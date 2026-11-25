@@ -352,6 +352,7 @@ static treg_t *treg_of(uint64_t tid)
     for (int i = 0; i < g_nthreads; i++) if (g_threads[i].c && g_threads[i].tid == tid) return &g_threads[i];
     return NULL;
 }
+extern void hp_stutter_add_susp(uint64_t us) __attribute__((weak));
 int w64_thread_suspend(uint64_t tid)            /* previous suspend count, -1 if unknown */
 {
     treg_t *t = treg_of(tid);
@@ -370,6 +371,7 @@ int w64_thread_suspend(uint64_t tid)            /* previous suspend count, -1 if
                     (unsigned long long)tid, (unsigned long long)t->c->rip);
         }
     }
+    if (hp_stutter_add_susp) hp_stutter_add_susp((w64_now_ns() - t0) / 1000ull);
     pthread_mutex_unlock(&g_susp_mu);
     return prev;
 }

@@ -135,7 +135,7 @@ public class PadView extends View {
             if (h == -3) { shown = !shown; release(); invalidate(); return true; }
             owner.put(id, h);
             if (h == -2) { rsX0 = lookX = e.getX(idx); rsY0 = lookY = e.getY(idx); rsT0 = e.getEventTime(); rsMoved = false; }
-            if (h >= 0) held |= btns[h].bits;
+            if (h >= 0) { held |= btns[h].bits; send(); }
             move(e);
             return true;
         }
@@ -164,6 +164,7 @@ public class PadView extends View {
     }
 
     private void move(MotionEvent e) {
+        boolean padChanged = false;
         for (int i = 0; i < e.getPointerCount(); i++) {
             Integer h = owner.get(e.getPointerId(i));
             if (h == null) continue;
@@ -171,14 +172,14 @@ public class PadView extends View {
             if (h == -1) {
                 float dx = (x - stickCx) / stickR, dy = (y - stickCy) / stickR, m = (float) Math.hypot(dx, dy);
                 if (m > 1) { dx /= m; dy /= m; }
-                lx = dx; ly = -dy;
+                if (dx != lx || -dy != ly) { lx = dx; ly = -dy; padChanged = true; }
             } else if (h == -2) {
                 if (Math.hypot(x - rsX0, y - rsY0) > stickR * 0.15f) rsMoved = true;
                 if (rsMoved) HouseActivity.nativeLook((x - lookX) * LOOK_GAIN / getWidth(), (y - lookY) * LOOK_GAIN / getHeight());
                 lookX = x; lookY = y;
             }
         }
-        send();
+        if (padChanged) send();
     }
 
     private void release() { owner.clear(); held = 0; lx = ly = rx = ry = 0; send(); }

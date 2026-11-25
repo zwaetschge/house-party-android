@@ -373,6 +373,441 @@ CH = "src/d3d11/d3d11_context_imm.h"
 replace(CH, '#ifndef DXVK_NATIVE\n#include "../util/sync/sync_signal.h"\n#endif', '#include "../util/sync/sync_signal.h"')
 replace(CH, '#ifndef DXVK_NATIVE\n    Rc<sync::CallbackFence> m_eventSignal;\n#endif', '    Rc<sync::CallbackFence> m_eventSignal;')
 
+# ---- HP_STUTTER: lightweight pipeline compile timing hook (no-op when HP_STUTTER unset) --------
+for _pf, _is_c in (("src/dxvk/dxvk_graphics.cpp", "0"), ("src/dxvk/dxvk_compute.cpp", "1")):
+    replace(_pf, "namespace dxvk {\n", 'extern "C" __attribute__((weak)) void hp_stutter_add_pipe(int is_compute, uint64_t us);\n\nnamespace dxvk {\n', 1)
+    replace(_pf,
+            "    // Time pipeline compilation for debugging purposes\n"
+            "    dxvk::high_resolution_clock::time_point t0, t1;\n\n"
+            "    if (Logger::logLevel() <= LogLevel::Debug)\n"
+            "      t0 = dxvk::high_resolution_clock::now();\n",
+            "    // Time pipeline compilation for debugging purposes\n"
+            "    dxvk::high_resolution_clock::time_point t0 = dxvk::high_resolution_clock::now(), t1;\n", 1)
+    replace(_pf,
+            "    if (Logger::logLevel() <= LogLevel::Debug) {\n"
+            "      t1 = dxvk::high_resolution_clock::now();\n",
+            "    t1 = dxvk::high_resolution_clock::now();\n"
+            "    if (hp_stutter_add_pipe) {\n"
+            "      auto us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();\n"
+            f"      hp_stutter_add_pipe({_is_c}, uint64_t(us > 0 ? us : 0));\n"
+            "    }\n"
+            "    if (Logger::logLevel() <= LogLevel::Debug) {\n", 1)
+
+# ---- Persistent Vulkan pipeline cache (VkPipelineCache -> vk_pipeline.cache) --------------------
+# DXVK 1.9 creates an empty VkPipelineCache every launch and never persists Adreno's compiled
+# binary shaders to disk, so every launch recompiles all SPIR-V pipelines from scratch.
+PCH = "src/dxvk/dxvk_pipecache.h"
+PCC = "src/dxvk/dxvk_pipecache.cpp"
+replace(PCH,
+        "#include <fstream>\n",
+        "#include <fstream>\n#include <mutex>\n")
+replace(PCH,
+        "    VkPipelineCache handle() const {\n      return m_handle;\n    }\n",
+        "    VkPipelineCache handle() const {\n      return m_handle;\n    }\n\n"
+        "    void noteCompiled();\n"
+        "    void saveToDisk();\n")
+replace(PCH,
+        "    Rc<vk::DeviceFn>        m_vkd;\n    VkPipelineCache         m_handle;\n",
+        "    Rc<vk::DeviceFn>        m_vkd;\n    VkPipelineCache         m_handle;\n"
+        "    std::string             m_path;\n"
+        "    std::mutex              m_saveMu;\n"
+        "    std::atomic<uint32_t>   m_dirty{0};\n"
+        "    std::atomic<bool>       m_anyCompiled{false};\n"
+        "    std::atomic<int64_t>    m_lastSaveMs{0};\n"
+        "    std::atomic<bool>       m_saving{false};\n")
+replace(PCC,
+        '#include "dxvk_pipecache.h"\n\nnamespace dxvk {',
+        '#include "dxvk_pipecache.h"\n'
+        '#include <cstdio>\n#include <mutex>\n#include <thread>\n#include <vector>\n\n'
+        'namespace dxvk {\n'
+        '  static std::mutex g_hpPipeCacheMu;\n'
+        '  static DxvkPipelineCache* g_hpPipeCache = nullptr;\n'
+        '}\n'
+        'extern "C" void hp_dxvk_save_pipeline_cache(void) {\n'
+        '  std::lock_guard<std::mutex> l(dxvk::g_hpPipeCacheMu);\n'
+        '  if (dxvk::g_hpPipeCache) dxvk::g_hpPipeCache->saveToDisk();\n'
+        '}\n\n'
+        'namespace dxvk {')
+replace(PCC,
+        "    info.initialDataSize  = 0;\n    info.pInitialData     = nullptr;\n    \n"
+        "    if (m_vkd->vkCreatePipelineCache(m_vkd->device(),\n        &info, nullptr, &m_handle) != VK_SUCCESS)\n"
+        "      throw DxvkError(\"DxvkPipelineCache: Failed to create cache\");\n  }",
+        "    std::vector<char> blob;\n"
+        "    std::string dir = env::getEnvVar(\"DXVK_STATE_CACHE_PATH\");\n"
+        "    if (!dir.empty()) {\n"
+        "      m_path = dir + (*dir.rbegin() == '/' ? \"\" : \"/\") + \"vk_pipeline.cache\";\n"
+        "      std::ifstream in(m_path, std::ios::binary | std::ios::ate);\n"
+        "      if (in) {\n"
+        "        auto sz = in.tellg();\n"
+        "        if (sz > 0 && sz <= (64 << 20)) {\n"
+        "          blob.resize(size_t(sz));\n"
+        "          in.seekg(0);\n"
+        "          if (!in.read(blob.data(), sz)) blob.clear();\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    info.initialDataSize  = blob.size();\n"
+        "    info.pInitialData     = blob.empty() ? nullptr : blob.data();\n"
+        "    if (m_vkd->vkCreatePipelineCache(m_vkd->device(),\n        &info, nullptr, &m_handle) != VK_SUCCESS) {\n"
+        "      info.initialDataSize = 0; info.pInitialData = nullptr;\n"
+        "      if (m_vkd->vkCreatePipelineCache(m_vkd->device(),\n          &info, nullptr, &m_handle) != VK_SUCCESS)\n"
+        "        throw DxvkError(\"DxvkPipelineCache: Failed to create cache\");\n"
+        "    } else if (!blob.empty()) {\n"
+        "      Logger::warn(str::format(\"hp: loaded VkPipelineCache (\", blob.size() >> 10, \" KB)\"));\n"
+        "    }\n"
+        "    std::lock_guard<std::mutex> l(g_hpPipeCacheMu);\n"
+        "    g_hpPipeCache = this;\n"
+        "  }\n\n"
+        "  void DxvkPipelineCache::noteCompiled() {\n"
+        "    if (m_path.empty()) return;\n"
+        "    m_anyCompiled.store(true, std::memory_order_relaxed);\n"
+        "    uint32_t d = m_dirty.fetch_add(1, std::memory_order_relaxed) + 1;\n"
+        "    if (d < 32) return;\n"
+        "    auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(\n"
+        "      dxvk::high_resolution_clock::now().time_since_epoch()).count();\n"
+        "    int64_t prev = m_lastSaveMs.load(std::memory_order_relaxed);\n"
+        "    if (nowMs - prev < 15000) return;\n"
+        "    if (!m_lastSaveMs.compare_exchange_strong(prev, nowMs)) return;\n"
+        "    m_dirty.store(0, std::memory_order_relaxed);\n"
+        "    if (m_saving.exchange(true)) return;\n"
+        "    Rc<DxvkPipelineCache> self(this);\n"
+        "    std::thread([self] () {\n"
+        "      self->saveToDisk();\n"
+        "      self->m_saving.store(false);\n"
+        "    }).detach();\n"
+        "  }\n\n"
+        "  void DxvkPipelineCache::saveToDisk() {\n"
+        "    if (m_path.empty() || !m_handle || !m_anyCompiled.load(std::memory_order_relaxed)) return;\n"
+        "    std::lock_guard<std::mutex> sl(m_saveMu);\n"
+        "    size_t sz = 0;\n"
+        "    if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_handle, &sz, nullptr) != VK_SUCCESS || sz == 0)\n"
+        "      return;\n"
+        "    std::vector<char> buf(sz);\n"
+        "    if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_handle, &sz, buf.data()) != VK_SUCCESS || sz == 0)\n"
+        "      return;\n"
+        "    std::string tmp = m_path + \".tmp\";\n"
+        "    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);\n"
+        "    if (out && out.write(buf.data(), std::streamsize(sz))) {\n"
+        "      out.close();\n"
+        "      std::rename(tmp.c_str(), m_path.c_str());\n"
+        "    }\n"
+        "  }")
+replace(PCC,
+        "  DxvkPipelineCache::~DxvkPipelineCache() {\n"
+        "    m_vkd->vkDestroyPipelineCache(\n      m_vkd->device(), m_handle, nullptr);\n  }",
+        "  DxvkPipelineCache::~DxvkPipelineCache() {\n"
+        "    { std::lock_guard<std::mutex> l(g_hpPipeCacheMu);\n"
+        "      if (g_hpPipeCache == this) g_hpPipeCache = nullptr; }\n"
+        "    saveToDisk();\n"
+        "    m_vkd->vkDestroyPipelineCache(\n      m_vkd->device(), m_handle, nullptr);\n  }")
+
+# ---- Lock-free pipeline compile + Async graphics pipeline compilation (dxvk-async) --------------
+# 1) Never hold sync::Spinlock m_mutex across vkCreateGraphicsPipelines / vkCreateComputePipelines
+#    (previously a background state-cache compile stalled the render thread on a 100%-CPU spinlock).
+# 2) Compile new graphics pipelines asynchronously on low-priority worker threads (default on
+#    Android; DXVK_ASYNC=0 disables) so camera turns / new NPCs don't hitch for 30-150 ms.
+GH = "src/dxvk/dxvk_graphics.h"
+GC = "src/dxvk/dxvk_graphics.cpp"
+CC = "src/dxvk/dxvk_compute.cpp"
+PMH = "src/dxvk/dxvk_pipemanager.h"
+PMC = "src/dxvk/dxvk_pipemanager.cpp"
+SCC = "src/dxvk/dxvk_state_cache.cpp"
+
+replace(GH,
+        "    VkPipeline pipeline() const {\n      return m_pipeline;\n    }\n",
+        "    VkPipeline pipeline() const {\n      return m_pipeline;\n    }\n\n"
+        "    void setPipeline(VkPipeline pipe) {\n      m_pipeline = pipe;\n    }\n")
+replace(GH,
+        "    void compilePipeline(\n      const DxvkGraphicsPipelineStateInfo&    state,\n      const DxvkRenderPass*                   renderPass);\n",
+        "    void compilePipeline(\n      const DxvkGraphicsPipelineStateInfo&    state,\n      const DxvkRenderPass*                   renderPass);\n\n"
+        "    void compilePipelineAsync(\n      const DxvkGraphicsPipelineStateInfo&    state,\n      const DxvkRenderPass*                   renderPass);\n")
+
+replace(PMH,
+        "#include <mutex>\n#include <unordered_map>\n",
+        "#include <atomic>\n#include <condition_variable>\n#include <mutex>\n#include <queue>\n#include <unordered_map>\n#include <vector>\n")
+replace(PMH,
+        "    void stopWorkerThreads() const;\n",
+        "    void stopWorkerThreads();\n\n"
+        "    bool asyncEnabled() const { return m_asyncEnabled; }\n\n"
+        "    void queueAsyncCompile(\n"
+        "            DxvkGraphicsPipeline*           pipe,\n"
+        "      const DxvkGraphicsPipelineStateInfo&  state,\n"
+        "      const DxvkRenderPass*                 renderPass);\n")
+replace(PMH,
+        "    std::unordered_map<\n"
+        "      DxvkGraphicsPipelineShaders,\n"
+        "      DxvkGraphicsPipeline,\n"
+        "      DxvkHash, DxvkEq> m_graphicsPipelines;\n",
+        "    std::unordered_map<\n"
+        "      DxvkGraphicsPipelineShaders,\n"
+        "      DxvkGraphicsPipeline,\n"
+        "      DxvkHash, DxvkEq> m_graphicsPipelines;\n\n"
+        "    struct AsyncJob {\n"
+        "      DxvkGraphicsPipeline*         pipe;\n"
+        "      DxvkGraphicsPipelineStateInfo state;\n"
+        "      const DxvkRenderPass*         renderPass;\n"
+        "    };\n"
+        "    bool                            m_asyncEnabled = false;\n"
+        "    std::atomic<bool>               m_asyncStop{false};\n"
+        "    dxvk::mutex                     m_asyncMu;\n"
+        "    dxvk::condition_variable        m_asyncCv;\n"
+        "    std::queue<AsyncJob>            m_asyncQueue;\n"
+        "    std::vector<dxvk::thread>       m_asyncThreads;\n"
+        "    void asyncWorkerFunc();\n")
+
+replace(PMC,
+        '#include "dxvk_state_cache.h"\n',
+        '#include "dxvk_state_cache.h"\n#include <sys/resource.h>\n')
+replace(PMC,
+        "    if (useStateCache != \"0\" && device->config().enableStateCache)\n      m_stateCache = new DxvkStateCache(device, this, passManager);\n  }",
+        "    if (useStateCache != \"0\" && device->config().enableStateCache)\n      m_stateCache = new DxvkStateCache(device, this, passManager);\n\n"
+        "    std::string asyncEnv = env::getEnvVar(\"DXVK_ASYNC\");\n"
+        "#ifdef __ANDROID__\n"
+        "    m_asyncEnabled = asyncEnv.empty() || asyncEnv != \"0\";\n"
+        "#else\n"
+        "    m_asyncEnabled = !asyncEnv.empty() && asyncEnv != \"0\";\n"
+        "#endif\n"
+        "    if (m_asyncEnabled) {\n"
+        "      uint32_t n = 2;\n"
+        "      Logger::warn(str::format(\"hp: DXVK async pipeline compiler enabled (\", n, \" threads)\"));\n"
+        "      for (uint32_t i = 0; i < n; i++)\n"
+        "        m_asyncThreads.emplace_back([this] () { asyncWorkerFunc(); });\n"
+        "    }\n  }")
+replace(PMC,
+        "  DxvkPipelineManager::~DxvkPipelineManager() {\n    \n  }",
+        "  DxvkPipelineManager::~DxvkPipelineManager() {\n    stopWorkerThreads();\n  }\n\n"
+        "  void DxvkPipelineManager::queueAsyncCompile(\n"
+        "          DxvkGraphicsPipeline*           pipe,\n"
+        "    const DxvkGraphicsPipelineStateInfo&  state,\n"
+        "    const DxvkRenderPass*                 renderPass) {\n"
+        "    { std::lock_guard<dxvk::mutex> lock(m_asyncMu);\n"
+        "      if (m_asyncStop.load()) return;\n"
+        "      m_asyncQueue.push({ pipe, state, renderPass });\n"
+        "    }\n"
+        "    m_asyncCv.notify_one();\n"
+        "  }\n\n"
+        "  void DxvkPipelineManager::asyncWorkerFunc() {\n"
+        "    env::setThreadName(\"dxvk-async\");\n"
+        "    setpriority(PRIO_PROCESS, 0, 10);\n"
+        "    for (;;) {\n"
+        "      AsyncJob job;\n"
+        "      { std::unique_lock<dxvk::mutex> lock(m_asyncMu);\n"
+        "        m_asyncCv.wait(lock, [this] () { return !m_asyncQueue.empty() || m_asyncStop.load(); });\n"
+        "        if (m_asyncQueue.empty()) break;\n"
+        "        job = std::move(m_asyncQueue.front());\n"
+        "        m_asyncQueue.pop();\n"
+        "      }\n"
+        "      job.pipe->compilePipelineAsync(job.state, job.renderPass);\n"
+        "    }\n"
+        "  }")
+replace(PMC,
+        "  void DxvkPipelineManager::stopWorkerThreads() const {\n"
+        "    if (m_stateCache != nullptr)\n"
+        "      m_stateCache->stopWorkerThreads();\n  }",
+        "  void DxvkPipelineManager::stopWorkerThreads() {\n"
+        "    if (m_stateCache != nullptr)\n"
+        "      m_stateCache->stopWorkerThreads();\n"
+        "    { std::lock_guard<dxvk::mutex> lock(m_asyncMu);\n"
+        "      m_asyncStop.store(true);\n"
+        "    }\n"
+        "    m_asyncCv.notify_all();\n"
+        "    for (auto& t : m_asyncThreads)\n"
+        "      if (t.joinable()) t.join();\n"
+        "    m_asyncThreads.clear();\n  }")
+
+replace(GC,
+        "  DxvkGraphicsPipeline::~DxvkGraphicsPipeline() {\n"
+        "    for (const auto& instance : m_pipelines)\n"
+        "      this->destroyPipeline(instance.pipeline());\n  }",
+        "  DxvkGraphicsPipeline::~DxvkGraphicsPipeline() {\n"
+        "    for (const auto& instance : m_pipelines)\n"
+        "      if (instance.pipeline())\n"
+        "        this->destroyPipeline(instance.pipeline());\n  }")
+replace(GC,
+        "  VkPipeline DxvkGraphicsPipeline::getPipelineHandle(\n"
+        "    const DxvkGraphicsPipelineStateInfo& state,\n"
+        "    const DxvkRenderPass*                renderPass) {\n"
+        "    DxvkGraphicsPipelineInstance* instance = nullptr;\n\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n"
+        "    \n"
+        "      instance = this->findInstance(state, renderPass);\n"
+        "      \n"
+        "      if (instance)\n"
+        "        return instance->pipeline();\n"
+        "      \n"
+        "      instance = this->createInstance(state, renderPass);\n"
+        "    }\n"
+        "    \n"
+        "    if (!instance)\n"
+        "      return VK_NULL_HANDLE;\n\n"
+        "    this->writePipelineStateToCache(state, renderPass->format());\n"
+        "    return instance->pipeline();\n"
+        "  }\n\n\n"
+        "  void DxvkGraphicsPipeline::compilePipeline(\n"
+        "    const DxvkGraphicsPipelineStateInfo& state,\n"
+        "    const DxvkRenderPass*                renderPass) {\n"
+        "    std::lock_guard<sync::Spinlock> lock(m_mutex);\n\n"
+        "    if (!this->findInstance(state, renderPass))\n"
+        "      this->createInstance(state, renderPass);\n"
+        "  }",
+        "  VkPipeline DxvkGraphicsPipeline::getPipelineHandle(\n"
+        "    const DxvkGraphicsPipelineStateInfo& state,\n"
+        "    const DxvkRenderPass*                renderPass) {\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n"
+        "      DxvkGraphicsPipelineInstance* instance = this->findInstance(state, renderPass);\n"
+        "      if (instance)\n"
+        "        return instance->pipeline();\n"
+        "      if (m_pipeMgr->asyncEnabled()\n"
+        "       && !m_flags.test(DxvkGraphicsPipelineFlag::HasTransformFeedback)\n"
+        "       && this->validatePipelineState(state)) {\n"
+        "        m_pipelines.emplace_back(state, renderPass, VK_NULL_HANDLE);\n"
+        "        m_pipeMgr->queueAsyncCompile(this, state, renderPass);\n"
+        "        return VK_NULL_HANDLE;\n"
+        "      }\n"
+        "    }\n"
+        "    if (!this->validatePipelineState(state))\n"
+        "      return VK_NULL_HANDLE;\n"
+        "    VkPipeline handle = this->createPipeline(state, renderPass);\n"
+        "    if (!handle)\n"
+        "      return VK_NULL_HANDLE;\n"
+        "    bool inserted = false;\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n"
+        "      DxvkGraphicsPipelineInstance* instance = this->findInstance(state, renderPass);\n"
+        "      if (instance) {\n"
+        "        if (!instance->pipeline()) { instance->setPipeline(handle); inserted = true; }\n"
+        "        else { this->destroyPipeline(handle); handle = instance->pipeline(); }\n"
+        "      } else {\n"
+        "        m_pipelines.emplace_back(state, renderPass, handle);\n"
+        "        inserted = true;\n"
+        "      }\n"
+        "    }\n"
+        "    if (inserted) {\n"
+        "      m_pipeMgr->m_numGraphicsPipelines += 1;\n"
+        "      this->writePipelineStateToCache(state, renderPass->format());\n"
+        "      m_pipeMgr->m_cache->noteCompiled();\n"
+        "    }\n"
+        "    return handle;\n"
+        "  }\n\n\n"
+        "  void DxvkGraphicsPipeline::compilePipeline(\n"
+        "    const DxvkGraphicsPipelineStateInfo& state,\n"
+        "    const DxvkRenderPass*                renderPass) {\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n"
+        "      DxvkGraphicsPipelineInstance* instance = this->findInstance(state, renderPass);\n"
+        "      if (instance && instance->pipeline())\n"
+        "        return;\n"
+        "    }\n"
+        "    if (!this->validatePipelineState(state))\n"
+        "      return;\n"
+        "    VkPipeline handle = this->createPipeline(state, renderPass);\n"
+        "    if (!handle)\n"
+        "      return;\n"
+        "    bool inserted = false;\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n"
+        "      DxvkGraphicsPipelineInstance* instance = this->findInstance(state, renderPass);\n"
+        "      if (instance) {\n"
+        "        if (!instance->pipeline()) { instance->setPipeline(handle); inserted = true; }\n"
+        "        else { this->destroyPipeline(handle); }\n"
+        "      } else {\n"
+        "        m_pipelines.emplace_back(state, renderPass, handle);\n"
+        "        inserted = true;\n"
+        "      }\n"
+        "    }\n"
+        "    if (inserted) {\n"
+        "      m_pipeMgr->m_numGraphicsPipelines += 1;\n"
+        "      m_pipeMgr->m_cache->noteCompiled();\n"
+        "    }\n"
+        "  }\n\n\n"
+        "  void DxvkGraphicsPipeline::compilePipelineAsync(\n"
+        "    const DxvkGraphicsPipelineStateInfo& state,\n"
+        "    const DxvkRenderPass*                renderPass) {\n"
+        "    this->compilePipeline(state, renderPass);\n"
+        "    this->writePipelineStateToCache(state, renderPass->format());\n"
+        "  }")
+
+# Also release spinlock during compute pipeline creation & mark cache dirty
+replace(CC,
+        "  VkPipeline DxvkComputePipeline::getPipelineHandle(\n"
+        "    const DxvkComputePipelineStateInfo& state) {\n"
+        "    DxvkComputePipelineInstance* instance = nullptr;\n\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n\n"
+        "      instance = this->findInstance(state);\n\n"
+        "      if (instance)\n"
+        "        return instance->pipeline();\n"
+        "    \n"
+        "      // If no pipeline instance exists with the given state\n"
+        "      // vector, create a new one and add it to the list.\n"
+        "      instance = this->createInstance(state);\n"
+        "    }\n"
+        "    \n"
+        "    if (!instance)\n"
+        "      return VK_NULL_HANDLE;\n\n"
+        "    this->writePipelineStateToCache(state);\n"
+        "    return instance->pipeline();\n"
+        "  }\n\n\n"
+        "  void DxvkComputePipeline::compilePipeline(\n"
+        "    const DxvkComputePipelineStateInfo& state) {\n"
+        "    std::lock_guard<sync::Spinlock> lock(m_mutex);\n\n"
+        "    if (!this->findInstance(state))\n"
+        "      this->createInstance(state);\n"
+        "  }",
+        "  VkPipeline DxvkComputePipeline::getPipelineHandle(\n"
+        "    const DxvkComputePipelineStateInfo& state) {\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n"
+        "      DxvkComputePipelineInstance* instance = this->findInstance(state);\n"
+        "      if (instance)\n"
+        "        return instance->pipeline();\n"
+        "    }\n"
+        "    VkPipeline handle = this->createPipeline(state);\n"
+        "    if (!handle)\n"
+        "      return VK_NULL_HANDLE;\n"
+        "    bool inserted = false;\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n"
+        "      DxvkComputePipelineInstance* instance = this->findInstance(state);\n"
+        "      if (instance) { this->destroyPipeline(handle); handle = instance->pipeline(); }\n"
+        "      else { m_pipelines.emplace_back(state, handle); inserted = true; }\n"
+        "    }\n"
+        "    if (inserted) {\n"
+        "      m_pipeMgr->m_numComputePipelines += 1;\n"
+        "      this->writePipelineStateToCache(state);\n"
+        "      m_pipeMgr->m_cache->noteCompiled();\n"
+        "    }\n"
+        "    return handle;\n"
+        "  }\n\n\n"
+        "  void DxvkComputePipeline::compilePipeline(\n"
+        "    const DxvkComputePipelineStateInfo& state) {\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n"
+        "      if (this->findInstance(state)) return;\n"
+        "    }\n"
+        "    VkPipeline handle = this->createPipeline(state);\n"
+        "    if (!handle) return;\n"
+        "    bool inserted = false;\n"
+        "    { std::lock_guard<sync::Spinlock> lock(m_mutex);\n"
+        "      if (this->findInstance(state)) this->destroyPipeline(handle);\n"
+        "      else { m_pipelines.emplace_back(state, handle); inserted = true; }\n"
+        "    }\n"
+        "    if (inserted) {\n"
+        "      m_pipeMgr->m_numComputePipelines += 1;\n"
+        "      m_pipeMgr->m_cache->noteCompiled();\n"
+        "    }\n"
+        "  }")
+
+# Lower state-cache compiler thread count (2 on Android) & priority (nice +10) so pre-warming
+# does not starve Unity's main thread or job workers.
+replace(SCC,
+        '#include "dxvk_state_cache.h"\n',
+        '#include "dxvk_state_cache.h"\n#include <sys/resource.h>\n')
+replace(SCC,
+        "    if (numWorkers <  1) numWorkers =  1;\n    if (numWorkers > 32) numWorkers = 32;\n",
+        "    if (numWorkers <  1) numWorkers =  1;\n"
+        "#ifdef __ANDROID__\n"
+        "    if (numWorkers >  2) numWorkers =  2;\n"
+        "#else\n"
+        "    if (numWorkers > 32) numWorkers = 32;\n"
+        "#endif\n")
+replace(SCC,
+        '    env::setThreadName("dxvk-shader");\n',
+        '    env::setThreadName("dxvk-shader");\n    setpriority(PRIO_PROCESS, 0, 10);\n')
+
 (args.output / "version.h").write_text('#define DXVK_VERSION "native-1.9.2b-hp-android"\n')
 (args.output / "PINNED_REVISION").write_text(PIN + "\n")
 (args.output / "PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n")

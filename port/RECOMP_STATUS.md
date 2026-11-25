@@ -123,3 +123,28 @@
     in-house **Save & Load** verified end-to-end (saved `11_25_2026-0440_0h 2m 13s.save` [988 KB] under
     `AppData/LocalLow/Eek/House Party/Saves/`, cold force-stop & relaunch, loaded via `LOAD GAME` back to exact
     backyard firepit position at **46.5 fps**).
+- Microstutter elimination on Odin 3 (0.1.5):
+  - **Persistent Adreno `VkPipelineCache`** (`gfx/dxvk/prepare.py` `dxvk_pipecache.{h,cpp}` + `android_main.c`):
+    loads `<userdir>/vk_pipeline.cache` on startup (`<= 64 MB`) and saves atomically (`.tmp` -> `rename`, mutex-guarded)
+    on a background thread every 32 compiled pipelines (throttled `>= 15 s`), on `SDL_EVENT_WILL_ENTER_BACKGROUND`, and
+    on device shutdown (skipping untouched probe caches). Startup shader stalls dropped from **17.8 s** (`f2 dt=12,795.7 ms`)
+    to **170.5 ms** (**75× faster**); cached house-load pipelines compile in `~0.36 ms` each (`75` pipelines in `27 ms`).
+  - **Lock-free pipeline compilation + Async graphics pipeline compilation (`dxvk-async`)** (`dxvk_graphics.{h,cpp}`,
+    `dxvk_compute.cpp`, `dxvk_pipemanager.{h,cpp}`): released `sync::Spinlock m_mutex` across `vkCreateGraphicsPipelines`
+    and `vkCreateComputePipelines`, added 2 low-priority (`nice +10`) `dxvk-async` worker threads (default on Android,
+    `DXVK_ASYNC=0` disables) so uncompiled non-XFB graphics pipelines compile off-thread instead of stalling the render thread
+    for 30–379 ms.
+  - **Capped background `DxvkStateCache` workers** (`dxvk_state_cache.cpp`): limited to `2` workers at `nice +10` on Android
+    (previously 5 normal-priority workers on 8-core Odin 3).
+  - **`PadView.java` touch-drag redraw fix**: stopped calling `invalidate()` on every 120 Hz right-half camera drag event
+    when stick/button state did not change.
+  - **Lightweight frame-time profiler** (`HP_STUTTER=1` in `gfx/hp_d3d11.cpp`, `dxvk_{graphics,compute}.cpp`, `runtime/src/core.c`).
+  - **Before/after measured on Odin 3 (24 GB, 1280×720, same in-house save, default args):**
+    - 0.1.4 baseline (`DXVK_ASYNC=0`, cold cache) during camera swipes: **`p50 = 36.6 ms, p95 = 129.0 ms, p99 = 241.6 ms, max = 379.3 ms`**
+      (`45–80 ms: 35`, `80–150 ms: 18`, `>150 ms: 5` in 150 frames).
+    - 0.1.5 final APK (`HP_STUTTER=1` only, default args):
+      - Standing in house (46.5–46.8 fps): **`p50 = 21.2–21.7 ms, p95 = 23.1–23.4 ms, p99 = 24.3–25.0 ms, max = 24.7–31.3 ms`**
+        (**0 frames ≥ 45 ms** across 600 frames).
+      - Continuous camera panning (37.7–38.1 fps): **`p50 = 21.8–28.7 ms, p95 = 29.6–32.1 ms, p99 = 31.1–42.9 ms, max = 42.8–59.2 ms`**
+        (**0 frames ≥ 60 ms / ≥ 80 ms / ≥ 150 ms** across 600 frames; even while compiling 65 new pipelines off-thread, `max = 55.8–58.9 ms`).
+      - Background/resume verified: `vk_pipeline.cache` saved (`8.19 MB`), same PID (`4330`), clean resume at `p50 = 24.5 ms, p95 = 30.7 ms`.

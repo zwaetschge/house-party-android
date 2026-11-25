@@ -23,6 +23,7 @@ void *hp_wsi_set_window(ANativeWindow *window);
 int hp_wsi_has_window(void);
 void hp_wsi_set_screen(uint32_t w, uint32_t h);
 void hp_wsi_pause(int paused, int wait_ms);
+void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
 void w64_user32_set_screen(int w, int h);
 void w64_user32_post_input(uint32_t msg, uint64_t wp, uint64_t lp);
 void w64_user32_key_state(int vk, int down);
@@ -87,6 +88,7 @@ static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
         w64_user32_post_input(WM_ACTIVATEAPP, 0, 0);
         hp_wsi_pause(1, 2000);
         hp_wsi_set_window(NULL);
+        if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
         w64_log("[android] paused (surface detached)");
     } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
         attach_surface();
@@ -332,6 +334,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     snprintf(w64_gamedir, sizeof w64_gamedir, "%s", argc > 1 ? argv[1] : "/sdcard/Android/data/ch.plum.houseparty/files/game");
     snprintf(w64_userdir, sizeof w64_userdir, "%s", argc > 2 ? argv[2] : "/sdcard/Android/data/ch.plum.houseparty/files/user");
     mkdir(w64_userdir, 0777);
+    setenv("DXVK_STATE_CACHE_PATH", w64_userdir, 0);
     char logp[1200];
     snprintf(logp, sizeof logp, "%s/runtime.log", w64_userdir);
     unlink(logp);

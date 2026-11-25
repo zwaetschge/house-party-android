@@ -505,7 +505,33 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
 // (DXGI_STATUS_OCCLUDED, no swap chain): on Windows it is signalled for every Present, and Unity
 // waits on it before each frame.
 extern "C" unsigned long hp_present_count(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
+static std::atomic<uint32_t> g_st_gp_n{0}, g_st_cp_n{0}, g_st_sp_n{0};
+static std::atomic<uint64_t> g_st_gp_us{0}, g_st_cp_us{0}, g_st_sp_us{0};
+static int stutter_on() {
+    static int on = -1;
+    if (on < 0) on = getenv("HP_STUTTER") && atoi(getenv("HP_STUTTER")) != 0 ? 1 : 0;
+    return on;
+}
+extern "C" void hp_stutter_add_pipe(int is_compute, uint64_t us) {
+    if (!stutter_on()) return;
+    if (is_compute) { g_st_cp_n.fetch_add(1, std::memory_order_relaxed); g_st_cp_us.fetch_add(us, std::memory_order_relaxed); }
+    else            { g_st_gp_n.fetch_add(1, std::memory_order_relaxed); g_st_gp_us.fetch_add(us, std::memory_order_relaxed); }
+}
+extern "C" void hp_stutter_add_susp(uint64_t us) {
+    if (!stutter_on()) return;
+    g_st_sp_n.fetch_add(1, std::memory_order_relaxed);
+    g_st_sp_us.fetch_add(us, std::memory_order_relaxed);
+}
+static uint64_t mono_us() {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000ull + (uint64_t)t.tv_nsec / 1000ull;
+}
 extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t sync, uint32_t flags, const void* params) {
+    static int sync_ovr = -2;
+    if (sync_ovr == -2) { const char* e = getenv("HP_SYNC_INTERVAL"); sync_ovr = e && *e ? atoi(e) : -1; }
+    if (sync_ovr >= 0) sync = (uint32_t)sync_ovr;
+    int st = stutter_on();
+    uint64_t pt0 = st ? mono_us() : 0;
     hp_wsi_present_begin();
     HRESULT hr;
     if (kind == NK_PRESENT1)
@@ -513,9 +539,46 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
     else
         hr = reinterpret_cast<HRESULT (*)(void*, UINT, UINT)>(fn)(self, sync, flags);
     hp_wsi_present_end();
+    uint64_t pt1 = st ? mono_us() : 0;
     static unsigned long n, bad;
     n++;
     __atomic_store_n(&g_frame, n, __ATOMIC_RELAXED);
+    if (st && !(flags & DXGI_PRESENT_TEST)) {
+        static uint64_t prev_t = 0;
+        static float dts[150];
+        static int dti = 0;
+        static uint32_t bkt[6], w_gp_n, w_cp_n, w_sp_n;
+        static uint64_t w_gp_us, w_cp_us, w_sp_us;
+        uint32_t gp_n = g_st_gp_n.exchange(0, std::memory_order_relaxed);
+        uint64_t gp_us = g_st_gp_us.exchange(0, std::memory_order_relaxed);
+        uint32_t cp_n = g_st_cp_n.exchange(0, std::memory_order_relaxed);
+        uint64_t cp_us = g_st_cp_us.exchange(0, std::memory_order_relaxed);
+        uint32_t sp_n = g_st_sp_n.exchange(0, std::memory_order_relaxed);
+        uint64_t sp_us = g_st_sp_us.exchange(0, std::memory_order_relaxed);
+        w_gp_n += gp_n; w_gp_us += gp_us; w_cp_n += cp_n; w_cp_us += cp_us; w_sp_n += sp_n; w_sp_us += sp_us;
+        if (prev_t) {
+            float dt = (float)(pt1 - prev_t) / 1000.0f;
+            float pr = (float)(pt1 - pt0) / 1000.0f;
+            int bi = dt < 20 ? 0 : dt < 30 ? 1 : dt < 45 ? 2 : dt < 80 ? 3 : dt < 150 ? 4 : 5;
+            bkt[bi]++;
+            if (dt >= 45.0f) {
+                static int spk = 0;
+                if (spk++ < 120)
+                    w64_log("[spike] f%lu dt=%.1fms pres=%.1fms sync=%u | gp=%u(%.1fms) cp=%u(%.1fms) susp=%u(%.1fms)",
+                            n, dt, pr, sync, gp_n, gp_us / 1000.0, cp_n, cp_us / 1000.0, sp_n, sp_us / 1000.0);
+            }
+            dts[dti++] = dt;
+            if (dti == 150) {
+                std::sort(dts, dts + 150);
+                w64_log("[stutter] 150f sync=%u p50=%.1f p95=%.1f p99=%.1f max=%.1f ms | <20:%u 20-30:%u 30-45:%u 45-80:%u 80-150:%u >150:%u | gp=%u(%.0fms) cp=%u(%.0fms) susp=%u(%.0fms)",
+                        sync, dts[75], dts[142], dts[148], dts[149], bkt[0], bkt[1], bkt[2], bkt[3], bkt[4], bkt[5],
+                        w_gp_n, w_gp_us / 1000.0, w_cp_n, w_cp_us / 1000.0, w_sp_n, w_sp_us / 1000.0);
+                dti = 0; std::memset(bkt, 0, sizeof bkt);
+                w_gp_n = w_cp_n = w_sp_n = 0; w_gp_us = w_cp_us = w_sp_us = 0;
+            }
+        }
+        prev_t = pt1;
+    }
     if (hr != S_OK && !(flags & DXGI_PRESENT_TEST)) {
         if (bad++ < 20) w64_log("[dxgi] Present #%lu (sync %u flags %#x) -> %#x", n, sync, flags, unsigned(hr));
         IDXGISwapChain2* sc2 = nullptr;
