@@ -266,6 +266,36 @@ static void reg_set(CPU *c, int wide)
     pthread_mutex_unlock(&g_reg_mu);
     RET(0);
 }
+/* A value the game finds when it has not stored one itself (platform defaults, e.g. graphics
+ * settings for phones): set only if missing. key in the stored form (lower case, "hkcu\\..."). */
+void w64_reg_default(const char *key, const char *name, uint32_t type, const void *data, uint32_t size)
+{
+    pthread_mutex_lock(&g_reg_mu); reg_load();
+    if (!val_find(key, name)) {
+        if (g_nreg == g_capreg) { g_capreg = g_capreg ? g_capreg * 2 : 64; g_reg = realloc(g_reg, sizeof *g_reg * (size_t)g_capreg); }
+        regval_t *v = &g_reg[g_nreg++];
+        v->key = strdup(key); v->name = strdup(name); v->type = type; v->size = size;
+        v->data = malloc(size ? size : 1); memcpy(v->data, data, size);
+        reg_save();
+        w64_log("[reg] default %s = %u bytes", name, size);
+    }
+    pthread_mutex_unlock(&g_reg_mu);
+}
+/* W64_REG_SET="name=int,name=int" (debug): overrides DWORD values of the game's key at start */
+void w64_reg_force(const char *key, const char *name, uint32_t type, const void *data, uint32_t size)
+{
+    pthread_mutex_lock(&g_reg_mu); reg_load();
+    regval_t *v = val_find(key, name);
+    if (!v) {
+        if (g_nreg == g_capreg) { g_capreg = g_capreg ? g_capreg * 2 : 64; g_reg = realloc(g_reg, sizeof *g_reg * (size_t)g_capreg); }
+        v = &g_reg[g_nreg++]; v->key = strdup(key); v->name = strdup(name); v->data = NULL;
+    }
+    free(v->data);
+    v->type = type; v->size = size; v->data = malloc(size ? size : 1); memcpy(v->data, data, size);
+    reg_save();
+    pthread_mutex_unlock(&g_reg_mu);
+    w64_log("[reg] forced %s", name);
+}
 static void RegSetValueExW_(CPU *c) { reg_set(c, 1); }
 static void RegSetValueExA_(CPU *c) { reg_set(c, 0); }
 static void reg_delete_value(CPU *c, int wide)

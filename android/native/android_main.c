@@ -90,6 +90,39 @@ int w64_audio_sink_open(int rate, int channels)
 void w64_audio_sink_write(const float *frames, int n) { if (g_astream) SDL_PutAudioStreamData(g_astream, frames, n * g_ach * (int)sizeof(float)); }
 int w64_audio_sink_queued(void) { return g_astream ? SDL_GetAudioStreamQueued(g_astream) / (g_ach * (int)sizeof(float)) : 0; }
 
+/* ---- House Party graphics settings (PlayerPrefs in the file-backed registry) ----
+ * The game's settings menu stores these as DWORDs. hp_prefs[].def is what a first start on Android
+ * gets (the game keeps whatever the player chooses later); W64_REG_SET="FSRResolutionScaling=2,Shadows=0"
+ * (prefix of the name) forces values for measurements. */
+void w64_reg_default(const char *key, const char *name, uint32_t type, const void *data, uint32_t size);
+void w64_reg_force(const char *key, const char *name, uint32_t type, const void *data, uint32_t size);
+static const char HP_KEY[] = "hkcu\\software\\eek\\house party";
+static const struct { const char *name; int def; } hp_prefs[] = {
+    { "QualityV1.3_h2856035122", -1 }, { "TextureQualityV1.3_h3047914061", -1 },
+    { "FSRResolutionScalingV1.3_h3294550251", -1 }, { "NVIDIADLSSV1.3_h1920586698", -1 },
+    { "ShadowsV1.3_h1593008106", -1 }, { "AOQualityV1.3_h4268865628", -1 }, { "VMFogQualityV1.3_h4140456359", -1 },
+    { "ReflectionsV1.3_h19943467", -1 }, { "MirrorsV1.3_h3233193333", -1 }, { "BloomV1.3_h253848188", -1 },
+    { "MotionBlurV1.3_h3802434504", -1 }, { "AntiAliasingV1.3_h3572285051", -1 }, { "VSyncGSyncV1.3_h943347406", -1 },
+    { "UnityGraphicsQuality_h1669003810", -1 },
+};
+static void hp_graphics_prefs(void)
+{
+    for (size_t i = 0; i < sizeof hp_prefs / sizeof *hp_prefs; i++)
+        if (hp_prefs[i].def >= 0) { uint32_t v = (uint32_t)hp_prefs[i].def; w64_reg_default(HP_KEY, hp_prefs[i].name, 4, &v, 4); }
+    const char *e = getenv("W64_REG_SET");
+    if (!e) return;
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", e);
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        char *eq = strchr(tok, '=');
+        if (!eq) continue;
+        *eq = 0;
+        uint32_t v = (uint32_t)atoi(eq + 1);
+        for (size_t i = 0; i < sizeof hp_prefs / sizeof *hp_prefs; i++)
+            if (!strncmp(hp_prefs[i].name, tok, strlen(tok))) { w64_reg_force(HP_KEY, hp_prefs[i].name, 4, &v, 4); break; }
+    }
+}
+
 /* ---- gamepads -> XInput pad 0 (the first SDL gamepad; the on-screen pad adds to it) ---- */
 static SDL_Gamepad *g_pad;
 static struct { uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; } g_hw, g_vpad;
@@ -279,6 +312,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
     if (chdir(w64_gamedir)) {}
+    hp_graphics_prefs();
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) { w64_log("[android] SDL_Init: %s", SDL_GetError()); return 1; }

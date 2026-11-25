@@ -7,6 +7,7 @@
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SDK=${ANDROID_SDK:-/sdk}
+[ -f $ROOT/build/libvpx-android/libvpx.a ] || sh $ROOT/tools/build_libvpx.sh
 NDK=$SDK/ndk/27.3.13750724
 CMAKE=$SDK/cmake/3.31.6/bin/cmake
 BD=$ROOT/build/android

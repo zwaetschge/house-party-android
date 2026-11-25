@@ -289,10 +289,12 @@ replace(MC, "  DxvkMemoryAllocator::~DxvkMemoryAllocator() {\n    \n  }",
         "    if (!env::getEnvVar(\"HP_MEMLOG\").empty())\n"
         "      Logger::warn(\"hp mem allocator destroyed\");\n  }")
 
-# Resources of a quarter chunk and more get their own device memory: freed render targets and
-# shadow maps would otherwise leave holes in the chunks that smaller allocations rarely fill.
+# Device-local resources of a quarter chunk and more get their own device memory: freed render
+# targets and shadow maps would otherwise leave holes in the chunks that smaller allocations rarely
+# fill. Host-visible memory (staging, dynamic buffers - short-lived, every frame) stays in chunks:
+# a vkAllocateMemory per upload cost ~5 % of the main thread on Adreno (kgsl ioctls).
 replace(MC, "    if (size >= type->chunkSize || dedAllocInfo) {\n      DxvkDeviceMemory devMem = this->tryAllocDeviceMemory(",
-        "    if (size >= type->chunkSize / 4 || dedAllocInfo) {\n      DxvkDeviceMemory devMem = this->tryAllocDeviceMemory(")
+        "    if (size >= (isDeviceLocal && !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? type->chunkSize / 4 : type->chunkSize) || dedAllocInfo) {\n      DxvkDeviceMemory devMem = this->tryAllocDeviceMemory(")
 
 # ---- GetFrameStatistics: a real SyncQPCTime ------------------------------------------------------
 # DXVK native fills SyncQPCTime only on Windows. Unity derives its unscaled clock from it: with the
