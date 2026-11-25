@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <algorithm>
 #include <sys/stat.h>
 
@@ -389,5 +390,11 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
         }
     }
     if (n == 1 || n == 100 || n == 1000) w64_log("[dxgi] %lu presents", n);
+    static struct timespec t0;
+    if (n % 300 == 1) {
+        struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+        if (n > 1) w64_log("[dxgi] %.1f fps", 300.0 / ((t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9));
+        t0 = t;
+    }
     return hr;
 }
