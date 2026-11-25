@@ -170,18 +170,26 @@ final class GameImporter {
         }
     }
 
-    /** A Plum Hub data pack (ZIP of the game folder) lying in dir, or null. */
-    static File findPack(File dir) {
-        File[] fs = dir == null ? null : dir.listFiles();
-        if (fs == null) return null;
-        for (File f : fs)
-            if (f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".zip") && !f.getName().endsWith(".part")) return f;
+    /** Where the Plum Hub client puts the data pack when it may not write to the OBB folder. */
+    static final File HUB_FALLBACK = new File("/sdcard/recomp");
+
+    /** A Plum Hub data pack (ZIP of the game folder) in one of dirs that this app can read, or null. */
+    static File findPack(File... dirs) {
+        for (File dir : dirs) {
+            File[] fs = dir == null ? null : dir.listFiles();
+            if (fs == null) continue;
+            for (File f : fs) {
+                String n = f.getName().toLowerCase(Locale.ROOT);
+                if (f.isFile() && f.canRead() && n.endsWith(".zip") && (dir != HUB_FALLBACK || n.startsWith("houseparty"))) return f;
+            }
+        }
         return null;
     }
 
-    /** Unpacks a data pack into dest (modules first, checked by SHA-256); the ZIP is deleted afterwards
-     *  so the game data does not take the space twice. */
-    Result extractPack(File zip) {
+    /** Unpacks a data pack into dest (modules first, checked by SHA-256). zip may be a /proc/self/fd
+     *  path of a document the user picked. afterwards runs on success (deletes the ZIP so the game data
+     *  does not take the space twice). */
+    Result extractPack(File zip, Runnable afterwards) {
         try (ZipFile z = new ZipFile(zip)) {
             List<ZipEntry> es = new ArrayList<>();
             for (Enumeration<? extends ZipEntry> en = z.entries(); en.hasMoreElements(); ) {
@@ -191,7 +199,7 @@ final class GameImporter {
                 es.add(e);
             }
             if (z.getEntry("HouseParty.exe") == null)
-                return new Result(false, zip.getName() + " enthält kein HouseParty.exe.");
+                return new Result(false, "Das Datenpaket enthält kein HouseParty.exe.");
             es.sort((a, b) -> Integer.compare(order(a.getName()), order(b.getName())));
             total = 0;
             long need = 0;
@@ -222,7 +230,7 @@ final class GameImporter {
             return new Result(false, "Entpacken fehlgeschlagen: " + e.getMessage());
         }
         if (!installed(dest)) return new Result(false, "Das Datenpaket ist unvollständig.");
-        zip.delete();
+        if (afterwards != null) try { afterwards.run(); } catch (RuntimeException ignored) { }
         return new Result(true, String.format(Locale.ROOT, "Datenpaket entpackt: %.2f GB.", total / 1e9));
     }
 

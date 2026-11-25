@@ -24,12 +24,13 @@ import java.util.Locale;
 
 /** Start screen: where the game data is, importing it, and starting the game. */
 public class Launcher extends Activity {
-    private static final int PICK_FOLDER = 1;
+    private static final int PICK_FOLDER = 1, PICK_PACK = 2;
     static final String PREFS = "houseparty";
     static final String PREF_FULL_RES = "full_res";
     private TextView status;
     private ProgressBar bar;
-    private Button play, importBtn;
+    private Button play, importBtn, packBtn;
+    private android.os.ParcelFileDescriptor packFd;
     private GameImporter importer;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -95,8 +96,12 @@ public class Launcher extends Activity {
         importBtn = new Button(this);
         importBtn.setText("Spieldaten importieren (Ordner wählen)");
         importBtn.setOnClickListener(v -> pickFolder());
+        packBtn = new Button(this);
+        packBtn.setText("Datenpaket (ZIP) wählen");
+        packBtn.setOnClickListener(v -> pickPack());
         row.addView(play);
         row.addView(importBtn);
+        row.addView(packBtn);
         col.addView(row);
 
         CheckBox fullRes = new CheckBox(this);
@@ -115,9 +120,10 @@ public class Launcher extends Activity {
         help.setText("Benötigt wird der Ordner deiner eigenen House-Party-Installation (GOG, Version 1.5.2.14040, "
                 + "mit HouseParty.exe, UnityPlayer.dll, GameAssembly.dll und HouseParty_Data; etwa 6 GB, mit DLCs mehr). "
                 + "Entweder über „Spieldaten importieren“ den Spielordner wählen, ihn per USB nach\n"
-                + importDir(this).getAbsolutePath() + "\nkopieren, oder die Zusatzdateien in Plum Hub laden (landen in\n"
+                + importDir(this).getAbsolutePath() + "\nkopieren, oder das Datenpaket in Plum Hub laden: es landet als ZIP in\n"
                 + (obbDir(this) != null ? obbDir(this).getAbsolutePath() : "Android/obb/ch.plum.houseparty")
-                + ").\n\nSpielstände und Einstellungen: " + userDir(this).getAbsolutePath());
+                + " und wird beim nächsten Öffnen entpackt. Liegt es in /sdcard/recomp, mit „Datenpaket (ZIP) wählen“ öffnen."
+                + "\n\nSpielstände und Einstellungen: " + userDir(this).getAbsolutePath());
         col.addView(help);
 
         ScrollView sv = new ScrollView(this);
@@ -135,8 +141,8 @@ public class Launcher extends Activity {
 
     private void refresh() {
         boolean ok = GameImporter.installed(gameDir(this));
-        File pack = ok ? null : GameImporter.findPack(obbDir(this));
-        if (pack != null && importer == null) { unpack(pack); return; }
+        File pack = ok ? null : GameImporter.findPack(obbDir(this), GameImporter.HUB_FALLBACK);
+        if (pack != null && importer == null) { unpack(pack, pack::delete); return; }
         play.setEnabled(ok);
         if (ok) {
             status.setText(String.format(Locale.ROOT, "Spieldaten gefunden (%s).",
@@ -146,10 +152,12 @@ public class Launcher extends Activity {
         }
     }
 
-    /** Plum Hub delivers the game data as one ZIP in the OBB folder: unpack it there. */
-    private void unpack(File pack) {
+    /** Plum Hub delivers the game data as one ZIP (OBB folder, or /sdcard/recomp): unpack it into
+     *  the OBB folder. */
+    private void unpack(File pack, Runnable afterwards) {
         play.setEnabled(false);
         importBtn.setEnabled(false);
+        packBtn.setEnabled(false);
         bar.setVisibility(View.VISIBLE);
         importer = new GameImporter(getContentResolver(), obbDir(this), (file, done, total, bps) -> ui.post(() -> {
             bar.setProgress(total > 0 ? (int) (done * 1000 / total) : 0);
@@ -158,11 +166,13 @@ public class Launcher extends Activity {
         }));
         final GameImporter imp = importer;
         new Thread(() -> {
-            GameImporter.Result r = imp.extractPack(pack);
+            GameImporter.Result r = imp.extractPack(pack, afterwards);
             ui.post(() -> {
                 importer = null;
+                if (packFd != null) { try { packFd.close(); } catch (Exception ignored) { } packFd = null; }
                 bar.setVisibility(View.GONE);
                 importBtn.setEnabled(true);
+                packBtn.setEnabled(true);
                 boolean ok = GameImporter.installed(gameDir(this));
                 play.setEnabled(ok);
                 status.setText(ok ? r.message + " Bereit zum Spielen." : r.message);
@@ -174,6 +184,16 @@ public class Launcher extends Activity {
         startActivity(new Intent(this, HouseActivity.class));
     }
 
+    /** The data pack picked by hand (e.g. where Plum Hub put it, /sdcard/recomp, which this app may
+     *  not list): read through its file descriptor. */
+    private void pickPack() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/x-zip-compressed", "application/octet-stream" });
+        startActivityForResult(i, PICK_PACK);
+    }
+
     private void pickFolder() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         startActivityForResult(i, PICK_FOLDER);
@@ -181,6 +201,18 @@ public class Launcher extends Activity {
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == PICK_PACK && res == RESULT_OK && data != null && data.getData() != null) {
+            Uri doc = data.getData();
+            try {
+                packFd = getContentResolver().openFileDescriptor(doc, "r");
+                unpack(new File("/proc/self/fd/" + packFd.getFd()), () -> {
+                    try { android.provider.DocumentsContract.deleteDocument(getContentResolver(), doc); } catch (Exception ignored) { }
+                });
+            } catch (Exception e) {
+                status.setText("Datenpaket nicht lesbar: " + e.getMessage());
+            }
+            return;
+        }
         if (req != PICK_FOLDER || res != RESULT_OK || data == null || data.getData() == null) return;
         Uri tree = data.getData();
         play.setEnabled(false);
