@@ -320,6 +320,55 @@ replace(SW, "#ifdef _WIN32\n    if (m_frameLatencyEvent) {\n      // Windows DXG
         "      for (UINT i = m_frameLatency; i < MaxLatency; i++)\n        hp_dxvk_sem_release(m_frameLatencyEvent);\n    }\n#endif\n"
         "#ifdef _WIN32\n    if (m_frameLatencyEvent) {\n      // Windows DXGI does not seem to handle the case where the new maximum\n")
 
+# ---- Android background/resume: recreate VkSurfaceKHR when ANativeWindow changes ----------------
+# On Android, leaving the app destroys the ANativeWindow and returning provides a new one. DXVK 1.9
+# only recreates m_surface when vkGetPhysicalDeviceSurfaceCapabilitiesKHR returns SURFACE_LOST,
+# which Adreno does not reliably return before vkCreateSwapchainKHR fails (killing Unity on resume).
+PH = "src/vulkan/vulkan_presenter.h"
+PC = "src/vulkan/vulkan_presenter.cpp"
+replace(PH, "    bool hasSwapChain() const {\n      return m_swapchain;\n    }\n",
+        "    bool hasSwapChain() const {\n      return m_swapchain;\n    }\n\n"
+        "    bool surfaceStale() const;\n")
+replace(PH, "    uint32_t m_imageIndex = 0;\n",
+        "    uint64_t m_surfaceGen = 0;\n    uint32_t m_imageIndex = 0;\n")
+replace(PC, '#include "../wsi/wsi_presenter.h"\n',
+        '#include "../wsi/wsi_presenter.h"\n\n'
+        'extern "C" __attribute__((weak)) uint64_t hp_wsi_surface_gen(void);\n')
+replace(PC, "  PresenterInfo Presenter::info() const {\n",
+        "  bool Presenter::surfaceStale() const {\n"
+        "    return hp_wsi_surface_gen && m_surfaceGen != hp_wsi_surface_gen();\n"
+        "  }\n\n"
+        "  PresenterInfo Presenter::info() const {\n")
+replace(PC, "    if (m_swapchain)\n      destroySwapchain();\n",
+        "    if (m_swapchain)\n      destroySwapchain();\n\n"
+        "#ifdef __ANDROID__\n"
+        "    if (m_surface)\n"
+        "      destroySurface();\n"
+        "    {\n"
+        "      VkResult sr = createSurface();\n"
+        "      if (sr != VK_SUCCESS) {\n"
+        "        m_info.imageCount = 0;\n"
+        "        m_info.format     = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };\n"
+        "        return sr == VK_ERROR_SURFACE_LOST_KHR ? VK_SUCCESS : sr;\n"
+        "      }\n"
+        "      if (hp_wsi_surface_gen)\n"
+        "        m_surfaceGen = hp_wsi_surface_gen();\n"
+        "    }\n"
+        "#endif\n")
+replace(PC, "    if ((status = m_vkd->vkCreateSwapchainKHR(m_vkd->device(),\n        &swapInfo, nullptr, &m_swapchain)) != VK_SUCCESS)\n      return status;\n",
+        "    if ((status = m_vkd->vkCreateSwapchainKHR(m_vkd->device(),\n        &swapInfo, nullptr, &m_swapchain)) != VK_SUCCESS) {\n"
+        "#ifdef __ANDROID__\n"
+        "      if (status == VK_ERROR_SURFACE_LOST_KHR || status == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {\n"
+        "        m_info.imageCount = 0;\n"
+        "        m_info.format     = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };\n"
+        "        return VK_SUCCESS;\n"
+        "      }\n"
+        "#endif\n"
+        "      return status;\n"
+        "    }\n")
+replace(SW, "    if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)\n      RecreateSwapChain(m_vsync);",
+        "    if ((status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR) || !m_presenter->hasSwapChain() || m_presenter->surfaceStale())\n      RecreateSwapChain(m_vsync);")
+
 CH = "src/d3d11/d3d11_context_imm.h"
 replace(CH, '#ifndef DXVK_NATIVE\n#include "../util/sync/sync_signal.h"\n#endif', '#include "../util/sync/sync_signal.h"')
 replace(CH, '#ifndef DXVK_NATIVE\n    Rc<sync::CallbackFence> m_eventSignal;\n#endif', '    Rc<sync::CallbackFence> m_eventSignal;')

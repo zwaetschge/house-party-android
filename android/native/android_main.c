@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 void *hp_wsi_set_window(ANativeWindow *window);
+int hp_wsi_has_window(void);
 void hp_wsi_set_screen(uint32_t w, uint32_t h);
 void hp_wsi_pause(int paused, int wait_ms);
 void w64_user32_set_screen(int w, int h);
@@ -73,6 +74,26 @@ static void attach_surface(void)
     ANativeWindow *nw = SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
     hp_wsi_set_window(nw);
     w64_log("[android] surface %p", (void *)nw);
+}
+
+#define WM_ACTIVATEAPP 0x001C
+
+/* Android lifecycle events MUST be handled synchronously in an event watch before
+ * surfaceDestroyed returns; waiting for SDL_WaitEventTimeout races with surface teardown. */
+static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
+{
+    (void)userdata;
+    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+        w64_user32_post_input(WM_ACTIVATEAPP, 0, 0);
+        hp_wsi_pause(1, 2000);
+        hp_wsi_set_window(NULL);
+        w64_log("[android] paused (surface detached)");
+    } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        attach_surface();
+        hp_wsi_pause(0, 0);
+        w64_user32_post_input(WM_ACTIVATEAPP, 1, 0);
+    }
+    return true;
 }
 
 /* ---- audio: the WASAPI emulation (runtime/src/wasapi.c) plays through an SDL audio stream ---- */
@@ -235,7 +256,6 @@ JNIEXPORT void JNICALL Java_ch_plum_houseparty_HouseActivity_nativeTap(JNIEnv *e
 #define WM_KEYDOWN     0x0100
 #define WM_KEYUP       0x0101
 #define WM_CHAR        0x0102
-#define WM_ACTIVATEAPP 0x001C
 static SDL_FingerID g_finger;
 static int g_finger_down, g_lx, g_ly;
 static unsigned long g_down_frame;
@@ -338,6 +358,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
     w64_log("[android] game %s user %s screen %dx%d args %s", w64_gamedir, w64_userdir, g_sw, g_sh, getenv("W64_ARGS"));
     attach_surface();
+    SDL_AddEventWatch(app_lifecycle_watch, NULL);
     pad_publish();
 
     pthread_attr_t at;
@@ -360,14 +381,16 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         case SDL_EVENT_GAMEPAD_BUTTON_UP: case SDL_EVENT_GAMEPAD_AXIS_MOTION:
             gamepad_event(&e);
             break;
-        case SDL_EVENT_WILL_ENTER_BACKGROUND:
-            w64_user32_post_input(WM_ACTIVATEAPP, 0, 0);
-            hp_wsi_pause(1, 2000);
-            break;
-        case SDL_EVENT_DID_ENTER_FOREGROUND:
-            attach_surface();
-            hp_wsi_pause(0, 0);
-            w64_user32_post_input(WM_ACTIVATEAPP, 1, 0);
+        case SDL_EVENT_WINDOW_RESTORED:
+        case SDL_EVENT_WINDOW_SHOWN:
+        case SDL_EVENT_WINDOW_EXPOSED:
+            if (!hp_wsi_has_window()) {
+                attach_surface();
+                if (hp_wsi_has_window()) {
+                    hp_wsi_pause(0, 0);
+                    w64_user32_post_input(WM_ACTIVATEAPP, 1, 0);
+                }
+            }
             break;
         case SDL_EVENT_TERMINATING:
         case SDL_EVENT_QUIT:

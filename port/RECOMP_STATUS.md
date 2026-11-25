@@ -99,3 +99,8 @@
   D3D11/DXVK submission off the main thread.
 - Measured on Odin 3 (1280×720, HDRP Medium, default args, 0.1.2): main menu 57–120 fps, intro 51–60 fps,
   living room & hallway in the house **38.9–43.5 fps** (steady ~40 fps), audio clean (0 short blocks).
+- Background/resume fix (0.1.3): handle `SDL_EVENT_WILL_ENTER_BACKGROUND` / `DID_ENTER_FOREGROUND`
+  synchronously via `SDL_AddEventWatch` (detaching `ANativeWindow` before `surfaceDestroyed` returns),
+  track surface generation in `hp_wsi.cpp`, and patch DXVK `Presenter::recreateSwapChain` /
+  `D3D11SwapChain::SynchronizePresent` (`gfx/dxvk/prepare.py`) to recreate `VkSurfaceKHR` on a new
+  `ANativeWindow` and treat transient `SURFACE_LOST` as occluded instead of failing `Present` (`E_FAIL`).

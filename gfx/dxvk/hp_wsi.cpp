@@ -8,6 +8,7 @@
 // presentation target is set by the platform layer (hp_wsi_set_window on
 // Android, hp_wsi_host_open on the host).
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -64,25 +65,33 @@ void* hp_wsi_window_handle(void) { std::lock_guard<std::mutex> l(g_mu); return g
 // the surface buffers are given that size. Without it the surface could still report the
 // display size when the game starts, and the game then rendered into part of a bigger back buffer.
 static bool g_screen_fixed = false;
+static std::atomic<uint64_t> g_surface_gen{0};
+static void hp_wsi_notify_gate(void);
+uint64_t hp_wsi_surface_gen(void) { return g_surface_gen.load(std::memory_order_acquire); }
+int hp_wsi_has_window(void) { std::lock_guard<std::mutex> l(g_mu); return g_window != nullptr; }
 void hp_wsi_set_screen(uint32_t w, uint32_t h) {
     std::lock_guard<std::mutex> l(g_mu);
     g_screen_w = w; g_screen_h = h; g_screen_fixed = true;
     if (g_window) ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, 0);
 }
 void* hp_wsi_set_window(ANativeWindow* window) {
-    std::lock_guard<std::mutex> l(g_mu);
-    if (window == g_window) return g_handle;
-    if (window) {
-        ANativeWindow_acquire(window);
-        if (g_screen_fixed) ANativeWindow_setBuffersGeometry(window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0);
-        else { g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        if (window == g_window) return g_handle;
+        if (window) {
+            ANativeWindow_acquire(window);
+            if (g_screen_fixed) ANativeWindow_setBuffersGeometry(window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0);
+            else { g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
+        }
+        if (g_window) ANativeWindow_release(g_window);
+        g_window = window;
+        g_buf_w = g_buf_h = 0;
+        g_surface_gen.fetch_add(1, std::memory_order_release);
+        // The HWND token stays the same for the life of the process: the swap chain keeps
+        // it, and a new surface after a pause must still be "its" window.
+        if (window && !g_handle) g_handle = reinterpret_cast<HWND>(++g_generation);
     }
-    if (g_window) ANativeWindow_release(g_window);
-    g_window = window;
-    g_buf_w = g_buf_h = 0;
-    // The HWND token stays the same for the life of the process: the swap chain keeps
-    // it, and a new surface after a pause must still be "its" window.
-    if (window && !g_handle) g_handle = reinterpret_cast<HWND>(++g_generation);
+    if (window) hp_wsi_notify_gate();
     return g_handle;
 }
 #else
@@ -142,6 +151,12 @@ void hp_wsi_pause(int paused, int wait_ms) {
     if (paused && wait_ms > 0) g_gate_cv.wait_for(l, std::chrono::milliseconds(wait_ms), [] { return !g_presenting; });
 }
 }
+#ifdef __ANDROID__
+static void hp_wsi_notify_gate(void) {
+    std::lock_guard<std::mutex> l(g_gate_mu);
+    g_gate_cv.notify_all();
+}
+#endif
 
 namespace dxvk {
 DxvkPlatformExts DxvkPlatformExts::s_instance;
