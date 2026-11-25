@@ -15,7 +15,7 @@ import org.libsdl.app.SDLActivity;
  */
 public class HouseActivity extends SDLActivity {
     /** Longest side of the render surface unless the player asked for full resolution. */
-    static final int RENDER_MAX = 1600;
+    static final int RENDER_MAX = 1280;      // memory: HDRP keeps ~30 screen-size targets
 
     @Override protected String[] getLibraries() {
         return new String[] { "SDL3", "main" };

@@ -38,9 +38,13 @@ android/native/android_main.c: SDL3 window → DXVK WSI (gfx/dxvk/hp_wsi.cpp), t
 ## Debug switches (env; on Android via `setprop debug.hp.env "A=1;B=2"`, max 91 chars)
 W64_TRACE, W64_EH_TRACE, W64_FILES, W64_WAITLOG, W64_LOGTRAP="text" (guest stack when the game logs it),
 HP_D3DTRACE=a-b (per-draw data hashes), HP_D3DDUMP=frame:a-b (render-target dumps → work/raw2png.py),
-HP_DXVK_LOG=2, HP_RP_MODE, HP_DXVK_EDS=0, HP_DXVK_ADRENO_SIM=1 (host: lavapipe without the Adreno 730's features).
+HP_DXVK_LOG=2, HP_RP_MODE, HP_DXVK_EDS=0, HP_DXVK_ADRENO_SIM=1 (host: lavapipe without the Adreno 730's features),
+memory: W64_MEMMAP=<s> (smaps report; `touch <userdir>/quit` closes the game), HP_RESLOG=1|2, HP_MEMLOG=1,
+HP_DXVK_CHUNK_MB, W64_ALLOCLOG=<bytes>, W64_WATCH=<s>, W64_PROF=1.
 
 ## Known device facts
 - Render sizes must be multiples of 16 (odd swap chain height → mosaic on the Tab S8 Ultra).
 - One HMONITOR for user32 and DXGI (Unity pairs them; otherwise no Screen.resolutions → game picks 1x1).
 - Game data on the device must be writable by the app (the game creates Mods/Languages/... folders).
+- Memory: the game needs ~7 GB on Android (Unity keeps ~1.2 GB of readable character textures on the CPU);
+  8 GB devices swap heavily and lmkd kills it in the house. Test on the Odin 3 (24 GB).

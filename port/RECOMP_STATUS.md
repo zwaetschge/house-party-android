@@ -6,7 +6,7 @@
 | M1 lift | done: HouseParty 403, UnityPlayer 62,218, GameAssembly 167,936, baselib 1,808, lib_burst_generated 2,024, libzipw 789 functions; 0 lift errors |
 | M2 host boot (-batchmode -nographics) | done 2026-11-25: Null gfx device, IL2CPP managed boot, HDRP Medium asset, scenes load/unload, player loop runs 240 s without fault (Galaxy/Vuplex plugins absent -> DllNotFound, handled) |
 | M3 graphics (DXVK) | done 2026-11-25: D3D11 via DXVK native 1.9.2b; content warning + main menu 3D scene render on host (lavapipe) and Tab S8 Ultra (Adreno 730) |
-| M4 Android | in progress: APK runs on the Tab S8 Ultra to the main menu; open: character animation (T-pose, "Rotation quaternions must be unit length" on host and device), menu buttons invisible, audio unverified |
+| M4 Android | in progress: main menu, New Game, intro, house loading and the first in-game scene run on the Tab S8 Ultra (8 GB); the game needs ~7 GB there (heavy swap, ~3 fps) and gets killed by lmkd after a few minutes in game. Next: Odin 3 (24 GB). Open: tiny in-game dialogue box, audio unverified |
 
 ## Fixes that got the headless boot through (2026-11-25)
 
@@ -33,3 +33,25 @@
 - .NET directory listing needs ntdll NtCreateFile/NtQueryDirectoryFile.
 - Input: raw input + window messages from touch/keys, XInput from SDL gamepads and an on-screen pad.
 - Audio: WASAPI emulation for FMOD (16-bit stereo, polled) → SDL audio stream.
+
+## 2026-11-25: into the house
+
+- Lifter: packed float compares and bit-string bt* fixed (T-pose); "Arial" for Unity's LegacyRuntime font
+  from a system font (menu labels).
+- Input: Unity's Input System registers XInput pads only at start-up and after a HID enumeration, which
+  ended early because `SetupDiGetClassDevsA` failed; it returns an empty list now and the virtual pad is
+  connected from the start. Taps and pad buttons are held for at least two presented frames.
+- "Initializing game" never finished: `VuplexWebViewWindows` (Chromium web view plugin) was missing and the
+  `DllNotFoundException` stopped the game's initialisation. `runtime/src/vuplex.c` is a stub DLL (no web
+  views; WebView_new gives NULL, setters report success).
+- Memory (Tab S8 Ultra, 7.4 GB usable): DXVK 1.9 allocated 128 MB chunks per memory type and never freed
+  them; a D3D11 device Unity creates only to probe the GPU (kept for the session) held 768 MB. Now 32 MB
+  chunks, freed when empty (one spare), resources of 8 MB and more in dedicated allocations: main menu
+  GPU memory 2.56 -> 1.72 GB. In the house: ~1.25 GB of live D3D11 resources (render targets ~500 MB at
+  1280x800), ~2.0 GB GPU memory in total, plus 4.3-4.9 GB of Unity's own memory, much of it texture data the
+  game keeps CPU-readable (~1.2 GB readable textures in the character/clothing/texture bundles).
+  Render size default is 1280 wide now.
+- Tools: `W64_MEMMAP=<s>` (largest mappings from /proc/self/smaps; `touch <userdir>/quit` sends WM_CLOSE),
+  `HP_RESLOG=1|2` (live D3D11 resources by kind, 2 = every target >= 2 MB), `HP_MEMLOG=1` (DXVK device
+  memory), `W64_ALLOCLOG=<bytes>` (VirtualAlloc regions with guest callers), `[exc]` log lines (IL2CPP
+  exception class + message; first 25, then every 500th), `W64_WATCH`/`W64_PROF` thread states/samples.

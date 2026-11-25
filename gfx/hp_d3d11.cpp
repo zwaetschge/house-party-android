@@ -308,9 +308,16 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                         d->ArraySize, unsigned(d->Format), d->BindFlags, bytes / 1024);
         }
         uint64_t r = call();
-        if (uint32_t(r) == 0 && d)
-            res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, false),
-                      tex_bytes(d->Width, d->Height, 1, d->MipLevels, d->ArraySize, d->Format) * std::max(1u, d->SampleDesc.Count));
+        if (uint32_t(r) == 0 && d) {
+            int k = tex_kind(d->Usage, d->BindFlags, d->MiscFlags, false);
+            int64_t b = tex_bytes(d->Width, d->Height, 1, d->MipLevels, d->ArraySize, d->Format) * std::max(1u, d->SampleDesc.Count);
+            static int verbose = -1;
+            if (verbose < 0) { const char* e = getenv("HP_RESLOG"); verbose = e && atoi(e) >= 2; }
+            if (verbose && b >= (2 << 20) && k != RK_TEX)
+                w64_log("[res] %s %ux%u mips %u arr %u fmt %u ms %u bind %#x misc %#x: %lld KB", rk_name[k], d->Width, d->Height, d->MipLevels,
+                        d->ArraySize, unsigned(d->Format), d->SampleDesc.Count, d->BindFlags, d->MiscFlags, (long long)(b >> 10));
+            res_track(a[3], k, b);
+        }
         return r;
     }
     case NK_TEX1D: {

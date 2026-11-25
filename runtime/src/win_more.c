@@ -33,7 +33,14 @@ static void RtlGetVersion_(CPU *c)
     RET(0);
 }
 static void RtlVerifyVersionInfo_(CPU *c) { RET(0); }   /* STATUS_SUCCESS: we satisfy any minimum */
-static void GetDpiForMonitor_(CPU *c) { if (A(2)) wr32(A(2), 96); if (A(3)) wr32(A(3), 96); RET(0); }
+static void GetDpiForMonitor_(CPU *c)
+{
+    static int logged;
+    if (!logged) { logged = 1; w64_log("[user32] GetDpiForMonitor(type %u) -> 96", AU(1)); }
+    if (A(2)) wr32(A(2), 96);
+    if (A(3)) wr32(A(3), 96);
+    RET(0);
+}
 static void GetDpiForWindow_(CPU *c) { RET(96); }
 static void AppPolicyGetProcessTerminationMethod_(CPU *c) { if (A(1)) wr32(A(1), 0); RET(0); }
 static void AppPolicyGetThreadInitializationType_(CPU *c) { if (A(1)) wr32(A(1), 0); RET(0); }
@@ -111,7 +118,29 @@ static void TzLocalToSystem_(CPU *c) { if (A(1) && A(2)) memcpy(AP(2), AP(1), 16
 static void timeGetTime_(CPU *c) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); RET((uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000)); }
 static void ret0(CPU *c) { RET(0); }
 static void mmsys_err(CPU *c) { RET(2); }                 /* MMSYSERR_BADDEVICEID */
-static void GetDeviceCaps_(CPU *c) { int i = AI(1); RET(i == 88 || i == 90 ? 96 : i == 12 ? 32 : i == 116 ? 60 : 0); }   /* LOGPIXELS, BITSPIXEL, VREFRESH */
+/* GetDeviceCaps: a 96-DPI display of the screen size (physical size in mm to match, so a DPI
+ * computed from HORZSIZE comes out as 96 too) */
+int w64_user32_mode(int i, int *w, int *h);
+static void GetDeviceCaps_(CPU *c)
+{
+    int i = AI(1), w = 1920, h = 1080, n = 0;
+    while (w64_user32_mode(n, &w, &h)) n++;          /* the last mode is the screen */
+    if (n) w64_user32_mode(n - 1, &w, &h);
+    int r = 0;
+    switch (i) {
+    case 88: case 90: r = 96; break;                 /* LOGPIXELSX/Y */
+    case 12: r = 32; break;                          /* BITSPIXEL */
+    case 14: r = 1; break;                           /* PLANES */
+    case 116: r = 60; break;                         /* VREFRESH */
+    case 8: case 118: r = w; break;                  /* HORZRES, DESKTOPHORZRES */
+    case 10: case 117: r = h; break;                 /* VERTRES, DESKTOPVERTRES */
+    case 4: r = (int)(w * 25.4 / 96 + 0.5); break;   /* HORZSIZE (mm) */
+    case 6: r = (int)(h * 25.4 / 96 + 0.5); break;   /* VERTSIZE (mm) */
+    }
+    static uint64_t seen;
+    if (i < 128 && !(seen >> (i / 2) & 1)) { seen |= 1ull << (i / 2); w64_log("[gdi] GetDeviceCaps(%d) -> %d", i, r); }
+    RET(r);
+}
 static void iphlp_none(CPU *c) { RET(232); }              /* ERROR_NO_DATA */
 static void HidD_GetHidGuid_(CPU *c) { memset(AP(0), 0, 16); RETV(); }
 /* an empty device list: Unity re-polls its XInput pads after walking it (a failure skips that) */
