@@ -16,8 +16,9 @@ no Wine, no Box64. **No game data is included** – you need your own copy of th
     game after a few minutes. Devices with 8 GB are too small for this game.
 
 ## Installing the game data
-Start the app and use **"Spieldaten importieren (Ordner wählen)"** to pick the game folder (the one with
-HouseParty.exe, UnityPlayer.dll, GameAssembly.dll and HouseParty_Data), or copy that folder's contents to
+Start the app and use **"Ordner wählen"** to pick the game folder (the one with
+HouseParty.exe, UnityPlayer.dll, GameAssembly.dll and HouseParty_Data), use **"Datenpaket (ZIP) wählen"**
+to unpack a ZIP/ZIP64 data pack (e.g. from `/sdcard/recomp`), or copy that folder's contents to
 `Android/obb/ch.plum.houseparty/`.
 
 ## Controls
@@ -47,8 +48,8 @@ deine eigene Kopie.
 - Benötigt: eigene GOG-Installation **1.5.2.14040** (DLCs optional) und ein Gerät mit **viel RAM**
   (das Spiel braucht 5–7 GB). Getestet: Odin 3 (24 GB) – Menü 57–120 fps, Intro 51–60 fps, im Haus ~39–44 fps. Auf dem
   Tab S8 Ultra (8 GB) reicht der Speicher nicht.
-- Spieldaten: in der App „Spieldaten importieren (Ordner wählen)“ oder den Spielordner nach
-  `Android/obb/ch.plum.houseparty/` kopieren.
+- Spieldaten: in der App „Ordner wählen“ oder „Datenpaket (ZIP) wählen“ (z. B. aus `/sdcard/recomp`), oder
+  den Spielordner nach `Android/obb/ch.plum.houseparty/` kopieren.
 - Steuerung: Tippen = Mausklick; im Spiel virtuelles Pad (linker Stick laufen, rechts wischen = umschauen),
   in Menüs blendet es sich aus. Gamepads funktionieren als Xbox-Controller.
 - Nicht verfügbar: Webseiten im Spiel (Vuplex), GOG Galaxy.

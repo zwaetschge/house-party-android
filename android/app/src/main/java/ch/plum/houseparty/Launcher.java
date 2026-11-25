@@ -89,19 +89,20 @@ public class Launcher extends Activity {
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(16), 0, 0);
+        row.setPadding(0, dp(12), 0, 0);
         play = new Button(this);
         play.setText("Spielen");
         play.setOnClickListener(v -> startGame());
         importBtn = new Button(this);
-        importBtn.setText("Spieldaten importieren (Ordner wählen)");
+        importBtn.setText("Ordner wählen");
         importBtn.setOnClickListener(v -> pickFolder());
         packBtn = new Button(this);
         packBtn.setText("Datenpaket (ZIP) wählen");
         packBtn.setOnClickListener(v -> pickPack());
-        row.addView(play);
-        row.addView(importBtn);
-        row.addView(packBtn);
+        LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        row.addView(play, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
+        row.addView(importBtn, wp);
+        row.addView(packBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
         col.addView(row);
 
         CheckBox fullRes = new CheckBox(this);
@@ -153,7 +154,7 @@ public class Launcher extends Activity {
     }
 
     /** Plum Hub delivers the game data as one ZIP (OBB folder, or /sdcard/recomp): unpack it into
-     *  the OBB folder. */
+     *  the OBB folder. When packFd is non-null, reads directly from its FileChannel (no /proc/self/fd). */
     private void unpack(File pack, Runnable afterwards) {
         play.setEnabled(false);
         importBtn.setEnabled(false);
@@ -165,8 +166,19 @@ public class Launcher extends Activity {
                     bps > 0 ? String.format(Locale.ROOT, " (%.0f MB/s)", bps / 1e6) : ""));
         }));
         final GameImporter imp = importer;
+        final android.os.ParcelFileDescriptor pfd = packFd;
         new Thread(() -> {
-            GameImporter.Result r = imp.extractPack(pack, afterwards);
+            GameImporter.Result r;
+            if (pfd != null) {
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(pfd.getFileDescriptor())) {
+                    r = imp.extractPack(fis.getChannel(), afterwards);
+                } catch (Exception e) {
+                    r = new GameImporter.Result(false, "Entpacken fehlgeschlagen: " + e.getMessage());
+                }
+            } else {
+                r = imp.extractPack(pack, afterwards);
+            }
+            final GameImporter.Result res = r;
             ui.post(() -> {
                 importer = null;
                 if (packFd != null) { try { packFd.close(); } catch (Exception ignored) { } packFd = null; }
@@ -175,7 +187,7 @@ public class Launcher extends Activity {
                 packBtn.setEnabled(true);
                 boolean ok = GameImporter.installed(gameDir(this));
                 play.setEnabled(ok);
-                status.setText(ok ? r.message + " Bereit zum Spielen." : r.message);
+                status.setText(ok ? res.message + " Bereit zum Spielen." : res.message);
             });
         }, "unpack").start();
     }
@@ -205,7 +217,8 @@ public class Launcher extends Activity {
             Uri doc = data.getData();
             try {
                 packFd = getContentResolver().openFileDescriptor(doc, "r");
-                unpack(new File("/proc/self/fd/" + packFd.getFd()), () -> {
+                if (packFd == null) { status.setText("Datenpaket nicht lesbar."); return; }
+                unpack(null, () -> {
                     try { android.provider.DocumentsContract.deleteDocument(getContentResolver(), doc); } catch (Exception ignored) { }
                 });
             } catch (Exception e) {

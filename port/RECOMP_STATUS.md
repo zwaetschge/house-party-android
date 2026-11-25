@@ -104,3 +104,18 @@
   track surface generation in `hp_wsi.cpp`, and patch DXVK `Presenter::recreateSwapChain` /
   `D3D11SwapChain::SynchronizePresent` (`gfx/dxvk/prepare.py`) to recreate `VkSurfaceKHR` on a new
   `ANativeWindow` and treat transient `SURFACE_LOST` as occluded instead of failing `Present` (`E_FAIL`).
+- SAF ZIP64 importer + low-RAM mode (0.1.4):
+  - `GameImporter.java` replaces `java.util.zip.ZipFile` with a pure-Java `FileChannel` ZIP/ZIP64 central-
+    directory reader (`STORED` + `DEFLATED`, ZIP64 EOCD + `0x0001` extra fields) that reads directly from
+    the SAF `ParcelFileDescriptor` without re-opening `/proc/self/fd/N` (fixes `EACCES` under scoped storage
+    when picking ZIPs from `/sdcard/recomp`). `Launcher.java` now uses weighted buttons so all three buttons
+    remain visible on narrow screens. Verified end-to-end on Android 14 (121 MB ZIP64 in `/sdcard/recomp`:
+    unpacked, SHA-256 verified all 3 modules, deleted source ZIP via `DocumentsContract.deleteDocument`).
+  - Automatic low-RAM mode on devices with ≤ 9 GB physical RAM (12+ GB devices unchanged): `HouseActivity.java`
+    caps render width to 960 px, `android_main.c` sets Very-Low/Eighth-Res first-start defaults
+    (`QualityV1.3=0`, `TextureQualityV1.3=0`, shadows/AO/fog/reflections/mirrors/bloom/AA off), and
+    `k32_sync.c` backs `VirtualAlloc(NULL, >= 64 KB)` from the 64 KB-aligned `memfd` arena (`fallocate`
+    hole-punch on `MEM_DECOMMIT`). Verified on Galaxy Tab S8 Ultra (8 GB): `RssAnon` dropped from 4.3–4.9 GB
+    to 81–421 MB (~4.08 GB in `/memfd:w64heap`), menu 25–49.8 fps, intro 8.2–9.3 fps, but Unity's total house
+    working set (~4.1 GB heap + ~1.5 GB GPU) still exceeds 7.4 GB usable RAM and triggers `lmkd` during house
+    load; 12+ GB RAM remains required for stable gameplay in the house.

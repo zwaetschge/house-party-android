@@ -12,13 +12,16 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Enumeration;
 import java.util.Locale;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
+import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
 
 /**
  * Copies the player's own House Party installation (GOG folder) into the app's storage.
@@ -186,37 +189,162 @@ final class GameImporter {
         return null;
     }
 
-    /** Unpacks a data pack into dest (modules first, checked by SHA-256). zip may be a /proc/self/fd
-     *  path of a document the user picked. afterwards runs on success (deletes the ZIP so the game data
-     *  does not take the space twice). */
-    Result extractPack(File zip, Runnable afterwards) {
-        try (ZipFile z = new ZipFile(zip)) {
-            List<ZipEntry> es = new ArrayList<>();
-            for (Enumeration<? extends ZipEntry> en = z.entries(); en.hasMoreElements(); ) {
-                ZipEntry e = en.nextElement();
-                String rel = e.getName();
-                if (e.isDirectory() || rel.contains("..") || rel.startsWith("/") || skipped(rel)) continue;
-                es.add(e);
+    private static final class ZEntry {
+        String name;
+        int method;
+        long compSize, size, localOff;
+    }
+
+    private static void readFully(FileChannel ch, long pos, ByteBuffer dst) throws IOException {
+        while (dst.hasRemaining()) {
+            int n = ch.read(dst, pos);
+            if (n < 0) throw new IOException("unerwartetes Dateiende im ZIP");
+            pos += n;
+        }
+    }
+
+    /** Minimal ZIP/ZIP64 central-directory reader over any seekable FileChannel (works directly on
+     *  an open SAF ParcelFileDescriptor without re-opening /proc/self/fd under scoped storage). */
+    private static List<ZEntry> readZipCentralDir(FileChannel ch) throws IOException {
+        long fileSize = ch.size();
+        if (fileSize < 22) throw new IOException("Datei zu klein für ZIP");
+        int tailLen = (int) Math.min(fileSize, 65557L);
+        long tailOff = fileSize - tailLen;
+        ByteBuffer tail = ByteBuffer.allocate(tailLen).order(ByteOrder.LITTLE_ENDIAN);
+        readFully(ch, tailOff, tail);
+        int eocd = -1;
+        for (int i = tailLen - 22; i >= 0; i--) {
+            if (tail.getInt(i) == 0x06054b50) { eocd = i; break; }
+        }
+        if (eocd < 0) throw new IOException("Kein ZIP-Inhaltsverzeichnis gefunden");
+        long cdEntries = tail.getShort(eocd + 10) & 0xFFFFL;
+        long cdSize = tail.getInt(eocd + 12) & 0xFFFFFFFFL;
+        long cdOff = tail.getInt(eocd + 16) & 0xFFFFFFFFL;
+        long eocdFileOff = tailOff + eocd;
+        if (eocdFileOff >= 20) {
+            ByteBuffer loc = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+            readFully(ch, eocdFileOff - 20, loc);
+            if (loc.getInt(0) == 0x07064b50) {
+                long z64Off = loc.getLong(8);
+                ByteBuffer z64 = ByteBuffer.allocate(56).order(ByteOrder.LITTLE_ENDIAN);
+                readFully(ch, z64Off, z64);
+                if (z64.getInt(0) != 0x06064b50) throw new IOException("Ungültiger ZIP64-Header");
+                cdEntries = z64.getLong(32);
+                cdSize = z64.getLong(40);
+                cdOff = z64.getLong(48);
             }
-            if (z.getEntry("HouseParty.exe") == null)
+        }
+        if (cdSize <= 0 || cdSize > (64L << 20)) throw new IOException("ZIP-Verzeichnis zu groß: " + cdSize);
+        ByteBuffer cd = ByteBuffer.allocate((int) cdSize).order(ByteOrder.LITTLE_ENDIAN);
+        readFully(ch, cdOff, cd);
+        List<ZEntry> out = new ArrayList<>((int) Math.min(cdEntries, 4096));
+        int p = 0;
+        for (long i = 0; i < cdEntries && p + 46 <= cd.capacity(); i++) {
+            if (cd.getInt(p) != 0x02014b50) throw new IOException("Defekter ZIP-Eintrag bei Offset " + p);
+            int method = cd.getShort(p + 10) & 0xFFFF;
+            long csz = cd.getInt(p + 20) & 0xFFFFFFFFL;
+            long usz = cd.getInt(p + 24) & 0xFFFFFFFFL;
+            int nlen = cd.getShort(p + 28) & 0xFFFF;
+            int elen = cd.getShort(p + 30) & 0xFFFF;
+            int clen = cd.getShort(p + 32) & 0xFFFF;
+            long loff = cd.getInt(p + 42) & 0xFFFFFFFFL;
+            byte[] nb = new byte[nlen];
+            cd.position(p + 46);
+            cd.get(nb);
+            String name = new String(nb, StandardCharsets.UTF_8);
+            int ep = p + 46 + nlen, eend = ep + elen;
+            while (ep + 4 <= eend) {
+                int tag = cd.getShort(ep) & 0xFFFF;
+                int sz = cd.getShort(ep + 2) & 0xFFFF;
+                ep += 4;
+                if (tag == 0x0001 && ep + sz <= eend) {
+                    int q = ep;
+                    if (usz == 0xFFFFFFFFL && q + 8 <= ep + sz) { usz = cd.getLong(q); q += 8; }
+                    if (csz == 0xFFFFFFFFL && q + 8 <= ep + sz) { csz = cd.getLong(q); q += 8; }
+                    if (loff == 0xFFFFFFFFL && q + 8 <= ep + sz) { loff = cd.getLong(q); }
+                }
+                ep += sz;
+            }
+            p += 46 + nlen + elen + clen;
+            if (name.endsWith("/") || name.contains("..") || name.startsWith("/") || skipped(name)) continue;
+            ZEntry ze = new ZEntry();
+            ze.name = name; ze.method = method; ze.compSize = csz; ze.size = usz; ze.localOff = loff;
+            out.add(ze);
+        }
+        return out;
+    }
+
+    private static InputStream openEntryStream(final FileChannel ch, ZEntry e) throws IOException {
+        ByteBuffer lh = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
+        readFully(ch, e.localOff, lh);
+        if (lh.getInt(0) != 0x04034b50) throw new IOException("Defekter ZIP-Local-Header für " + e.name);
+        int nlen = lh.getShort(26) & 0xFFFF;
+        int elen = lh.getShort(28) & 0xFFFF;
+        final long start = e.localOff + 30L + nlen + elen;
+        InputStream bounded = new InputStream() {
+            long pos = start, rem = e.compSize;
+            @Override public int read() throws IOException {
+                byte[] b = new byte[1];
+                int n = read(b, 0, 1);
+                return n < 0 ? -1 : (b[0] & 0xFF);
+            }
+            @Override public int read(byte[] b, int off, int len) throws IOException {
+                if (len == 0) return 0;
+                if (rem <= 0) return -1;
+                int want = (int) Math.min(len, rem);
+                ByteBuffer bb = ByteBuffer.wrap(b, off, want);
+                int n = ch.read(bb, pos);
+                if (n < 0) return -1;
+                pos += n; rem -= n;
+                return n;
+            }
+        };
+        if (e.method == 0) return bounded;
+        if (e.method == 8) {
+            final Inflater inf = new Inflater(true);
+            return new InflaterInputStream(bounded, inf, 65536) {
+                @Override public void close() throws IOException {
+                    try { super.close(); } finally { inf.end(); }
+                }
+            };
+        }
+        throw new IOException("Nicht unterstützte ZIP-Kompression (" + e.method + ") für " + e.name);
+    }
+
+    /** Unpacks a data pack file into dest (modules first, checked by SHA-256). */
+    Result extractPack(File zip, Runnable afterwards) {
+        try (FileInputStream fis = new FileInputStream(zip)) {
+            return extractPack(fis.getChannel(), afterwards);
+        } catch (Exception e) {
+            return new Result(false, "Entpacken fehlgeschlagen: " + e.getMessage());
+        }
+    }
+
+    /** Unpacks a data pack from an already-open seekable FileChannel (e.g. SAF ParcelFileDescriptor). */
+    Result extractPack(FileChannel ch, Runnable afterwards) {
+        try {
+            List<ZEntry> es = readZipCentralDir(ch);
+            boolean hasExe = false;
+            for (ZEntry e : es) if ("HouseParty.exe".equals(e.name)) { hasExe = true; break; }
+            if (!hasExe)
                 return new Result(false, "Das Datenpaket enthält kein HouseParty.exe.");
-            es.sort((a, b) -> Integer.compare(order(a.getName()), order(b.getName())));
+            es.sort((a, b) -> Integer.compare(order(a.name), order(b.name)));
             total = 0;
             long need = 0;
-            for (ZipEntry e : es) {
-                total += e.getSize();
-                File f = new File(dest, e.getName());
-                if (!(f.isFile() && f.length() == e.getSize())) need += e.getSize();
+            for (ZEntry e : es) {
+                total += e.size;
+                File f = new File(dest, e.name);
+                if (!(f.isFile() && f.length() == e.size)) need += e.size;
             }
             if (need > freeBytes(dest) - (500L << 20))
                 return new Result(false, String.format(Locale.ROOT, "Zu wenig freier Speicher zum Entpacken: %.1f GB nötig, %.1f GB frei.", need / 1e9, freeBytes(dest) / 1e9));
             t0 = System.nanoTime(); done = 0;
-            for (ZipEntry e : es) {
+            for (ZEntry e : es) {
                 if (cancelled) return new Result(false, "Entpacken abgebrochen.");
-                String rel = e.getName();
+                String rel = e.name;
                 File out = new File(dest, rel);
-                if (out.isFile() && out.length() == e.getSize()) { done += e.getSize(); tick(rel); }
-                else try (InputStream in = z.getInputStream(e)) { copy(in, out, rel); }
+                if (out.isFile() && out.length() == e.size) { done += e.size; tick(rel); }
+                else try (InputStream in = openEntryStream(ch, e)) { copy(in, out, rel); }
                 String want = moduleHash(rel);
                 if (want != null) {
                     String h = sha256(out);

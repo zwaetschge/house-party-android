@@ -44,7 +44,9 @@ uint64_t w64_thread_id(void);
 #define GRAN      (64u << 10)
 #define ARENA     (48ull << 30)
 static uint8_t *g_arena;
+static size_t g_arena_off;
 static int g_arena_fd = -1, g_arena_state;      /* 0 = untried, 1 = on, -1 = off */
+static int g_va_memfd_state;                    /* 0 = untried, 1 = on, -1 = off */
 static struct run { uint64_t start, len; } *g_free;
 static int g_nfree, g_capfree;
 static pthread_mutex_t g_arena_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -64,10 +66,15 @@ static int arena_on(void)
         g_arena_state = -1;
         if (want) {
             int fd = (int)syscall(__NR_memfd_create, "w64heap", 0u);
-            if (fd >= 0 && ftruncate(fd, (off_t)ARENA) == 0) {
-                void *b = mmap(NULL, ARENA, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
-                if (b != MAP_FAILED) {
-                    g_arena = b; g_arena_fd = fd; g_arena_state = 1;
+            if (fd >= 0 && ftruncate(fd, (off_t)(ARENA + GRAN)) == 0) {
+                uint8_t *q = mmap(NULL, ARENA + GRAN, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
+                if (q != MAP_FAILED) {
+                    /* Align base to 64 KB (GRAN) so VirtualAlloc regions in the arena keep Win64 granularity. */
+                    uint8_t *a = (uint8_t *)(((uintptr_t)q + GRAN - 1) & ~(uintptr_t)(GRAN - 1));
+                    size_t off = (size_t)(a - q);
+                    if (off) munmap(q, off);
+                    if (GRAN - off) munmap(a + ARENA, GRAN - off);
+                    g_arena = a; g_arena_off = off; g_arena_fd = fd; g_arena_state = 1;
                     g_capfree = 1024; g_free = malloc(sizeof *g_free * (size_t)g_capfree);
                     g_free[0].start = 0; g_free[0].len = ARENA / GRAN; g_nfree = 1;
                     w64_log("[lowmem] big allocations (>= %u KB) in a %llu GB memfd arena", BIG_MIN >> 10, (unsigned long long)(ARENA >> 30));
@@ -78,6 +85,24 @@ static int arena_on(void)
     }
     pthread_mutex_unlock(&g_arena_mu);
     return g_arena_state > 0;
+}
+static int va_memfd_on(void)
+{
+    if (g_va_memfd_state) return g_va_memfd_state > 0;
+    const char *e = getenv("W64_LOWMEM_VA");
+    uint64_t ram = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
+#ifdef __ANDROID__
+    int want = e ? (atoi(e) != 0) : (ram > 0 && ram <= (9ull << 30));
+#else
+    int want = e && atoi(e) != 0;
+#endif
+    if (want && arena_on()) {
+        g_va_memfd_state = 1;
+        w64_log("[lowmem] VirtualAlloc (>= %u KB) backed by memfd arena (RAM %llu MB)", GRAN >> 10, (unsigned long long)(ram >> 20));
+    } else {
+        g_va_memfd_state = -1;
+    }
+    return g_va_memfd_state > 0;
 }
 static int in_arena(const void *p) { return g_arena && (const uint8_t *)p >= g_arena && (const uint8_t *)p < g_arena + ARENA; }
 static void *arena_alloc(size_t bytes)
@@ -99,7 +124,7 @@ static void *arena_alloc(size_t bytes)
 static void arena_free(void *p, size_t bytes)
 {
     uint64_t st = (uint64_t)((uint8_t *)p - g_arena) / GRAN, len = (bytes + GRAN - 1) / GRAN;
-    fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(st * GRAN), (off_t)(len * GRAN));
+    fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(g_arena_off + st * GRAN), (off_t)(len * GRAN));
     pthread_mutex_lock(&g_arena_mu);
     g_arena_live -= len * GRAN;
     int i = 0;
@@ -281,6 +306,9 @@ static void VirtualAlloc_(CPU *c)
     if (addr) {
         p = mmap((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    } else if (size >= GRAN && va_memfd_on()) {
+        p = arena_alloc((size_t)size);
+        if (!p) p = MAP_FAILED;
     } else {
         /* Windows hands out regions on the 64 KB allocation granularity; Unity's allocators find
          * their block headers by masking pointers, so a 4 KB-aligned mmap makes regions overlap. */
@@ -311,8 +339,16 @@ static void VirtualFree_(CPU *c)
     uint64_t addr = A(0);
     uint32_t type = AU(2);
     if (!(type & 0x8000)) {                 /* MEM_DECOMMIT: zero the pages */
-        uint64_t sz = (A(1) + 0xFFF) & ~0xFFFull;
-        if (sz) madvise((void *)(uintptr_t)(addr & ~0xFFFull), sz, MADV_DONTNEED);
+        uint64_t a0 = addr & ~0xFFFull;
+        uint64_t sz = (A(1) + (addr - a0) + 0xFFF) & ~0xFFFull;
+        if (sz) {
+            if (in_arena((void *)(uintptr_t)a0)) {
+                uint64_t off = g_arena_off + (a0 - (uint64_t)(uintptr_t)g_arena);
+                fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)sz);
+            } else {
+                madvise((void *)(uintptr_t)a0, sz, MADV_DONTNEED);
+            }
+        }
         RET(1);
     }
     pthread_mutex_lock(&g_vmu);
@@ -320,7 +356,8 @@ static void VirtualFree_(CPU *c)
         if ((*pp)->base == addr) {
             vreg_t *r = *pp; *pp = r->next;
             pthread_mutex_unlock(&g_vmu);
-            munmap((void *)(uintptr_t)r->base, r->size);
+            if (in_arena((void *)(uintptr_t)r->base)) arena_free((void *)(uintptr_t)r->base, r->size);
+            else munmap((void *)(uintptr_t)r->base, r->size);
             w64_vmem_live -= r->size;
             free(r);
             RET(1);

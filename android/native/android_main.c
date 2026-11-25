@@ -118,18 +118,25 @@ int w64_audio_sink_queued(void) { return g_astream ? SDL_GetAudioStreamQueued(g_
 void w64_reg_default(const char *key, const char *name, uint32_t type, const void *data, uint32_t size);
 void w64_reg_force(const char *key, const char *name, uint32_t type, const void *data, uint32_t size);
 static const char HP_KEY[] = "hkcu\\software\\eek\\house party";
-static const struct { const char *name; int def; } hp_prefs[] = {
-    { "QualityV1.3_h2856035122", -1 }, { "TextureQualityV1.3_h3047914061", -1 },
-    { "FSRResolutionScalingV1.3_h3294550251", -1 }, { "NVIDIADLSSV1.3_h1920586698", -1 },
-    { "ShadowsV1.3_h1593008106", -1 }, { "AOQualityV1.3_h4268865628", -1 }, { "VMFogQualityV1.3_h4140456359", -1 },
-    { "ReflectionsV1.3_h19943467", -1 }, { "MirrorsV1.3_h3233193333", -1 }, { "BloomV1.3_h253848188", -1 },
-    { "MotionBlurV1.3_h3802434504", -1 }, { "AntiAliasingV1.3_h3572285051", -1 }, { "VSyncGSyncV1.3_h943347406", -1 },
-    { "UnityGraphicsQuality_h1669003810", -1 },
+static const struct { const char *name; int def; int low_def; } hp_prefs[] = {
+    { "QualityV1.3_h2856035122", -1, 0 }, { "TextureQualityV1.3_h3047914061", -1, 0 },
+    { "FSRResolutionScalingV1.3_h3294550251", -1, -1 }, { "NVIDIADLSSV1.3_h1920586698", -1, -1 },
+    { "ShadowsV1.3_h1593008106", -1, 0 }, { "AOQualityV1.3_h4268865628", -1, 0 }, { "VMFogQualityV1.3_h4140456359", -1, 0 },
+    { "ReflectionsV1.3_h19943467", -1, 0 }, { "MirrorsV1.3_h3233193333", -1, 0 }, { "BloomV1.3_h253848188", -1, 0 },
+    { "MotionBlurV1.3_h3802434504", -1, 0 }, { "AntiAliasingV1.3_h3572285051", -1, 0 }, { "VSyncGSyncV1.3_h943347406", -1, -1 },
+    { "UnityGraphicsQuality_h1669003810", -1, 0 },
 };
 static void hp_graphics_prefs(void)
 {
-    for (size_t i = 0; i < sizeof hp_prefs / sizeof *hp_prefs; i++)
-        if (hp_prefs[i].def >= 0) { uint32_t v = (uint32_t)hp_prefs[i].def; w64_reg_default(HP_KEY, hp_prefs[i].name, 4, &v, 4); }
+    uint64_t ram = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
+    const char *lp = getenv("W64_LOWMEM_PRESET");
+    int low_ram = lp ? (atoi(lp) != 0) : (ram > 0 && ram <= (9ull << 30));
+    if (low_ram)
+        w64_log("[lowmem] low-RAM graphics defaults enabled (RAM %llu MB)", (unsigned long long)(ram >> 20));
+    for (size_t i = 0; i < sizeof hp_prefs / sizeof *hp_prefs; i++) {
+        int d = low_ram ? hp_prefs[i].low_def : hp_prefs[i].def;
+        if (d >= 0) { uint32_t v = (uint32_t)d; w64_reg_default(HP_KEY, hp_prefs[i].name, 4, &v, 4); }
+    }
     const char *e = getenv("W64_REG_SET");
     if (!e) return;
     char buf[256];

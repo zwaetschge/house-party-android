@@ -9,8 +9,8 @@ android {
         applicationId = "ch.plum.houseparty"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
         ndk { abiFilters += "arm64-v8a" }
     }
     // libmain.so (runtime + lifted game code + DXVK) and libSDL3.so are prebuilt with the NDK from the
