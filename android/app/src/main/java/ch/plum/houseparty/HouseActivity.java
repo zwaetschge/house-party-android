@@ -25,9 +25,16 @@ public class HouseActivity extends SDLActivity {
         return new String[] { Launcher.gameDir(this).getAbsolutePath(), Launcher.userDir(this).getAbsolutePath() };
     }
 
+    /** On-screen pad state for XInput pad 0 (PadView); implemented in android_main.c. */
+    static native void nativeSetPad(int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
+    /** A click at a relative position of the game surface. */
+    static native void nativeTap(float x, float y);
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         if (mSurface == null) return;
+        if (mLayout != null)
+            mLayout.addView(new PadView(this), new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         // HDRP renders every frame at the surface size; a smaller buffer is scaled up by the
         // compositor at no cost, and SDLSurface maps touch coordinates from the view to it.
         SharedPreferences prefs = getSharedPreferences(Launcher.PREFS, MODE_PRIVATE);

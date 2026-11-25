@@ -28,6 +28,8 @@ void w64_user32_key_state(int vk, int down);
 void w64_user32_mouse_pos(int x, int y);
 void w64_user32_raw_mouse(int dx, int dy, uint16_t buttons, int16_t wheel);
 void w64_user32_key(int vk, int down);
+void w64_xinput_set(int idx, int connected, uint16_t buttons, uint8_t lt, uint8_t rt,
+                    int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 
 void w64_shutdown(int code)
 {
@@ -61,7 +63,7 @@ static void *game_thread(void *arg)
     return NULL;
 }
 
-static int g_sw, g_sh;                  /* render surface = the game's screen */
+/* g_sw, g_sh (declared above): render surface = the game's screen */
 static SDL_Window *g_win;
 
 static void attach_surface(void)
@@ -85,6 +87,87 @@ int w64_audio_sink_open(int rate, int channels)
 }
 void w64_audio_sink_write(const float *frames, int n) { if (g_astream) SDL_PutAudioStreamData(g_astream, frames, n * g_ach * (int)sizeof(float)); }
 int w64_audio_sink_queued(void) { return g_astream ? SDL_GetAudioStreamQueued(g_astream) / (g_ach * (int)sizeof(float)) : 0; }
+
+/* ---- gamepads -> XInput pad 0 (the first SDL gamepad; the on-screen pad adds to it) ---- */
+static SDL_Gamepad *g_pad;
+static struct { uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; } g_hw, g_vpad;
+static pthread_mutex_t g_pad_mu = PTHREAD_MUTEX_INITIALIZER;
+static void pad_publish(void)
+{
+    pthread_mutex_lock(&g_pad_mu);
+    int on = g_pad != NULL || g_vpad.buttons || g_vpad.lx || g_vpad.ly || g_vpad.rx || g_vpad.ry || g_vpad.lt || g_vpad.rt;
+    static int ever;
+    if (on) ever = 1;
+    #define PICK(f) (g_vpad.f ? g_vpad.f : g_hw.f)
+    w64_xinput_set(0, ever, g_hw.buttons | g_vpad.buttons, g_hw.lt > g_vpad.lt ? g_hw.lt : g_vpad.lt, g_hw.rt > g_vpad.rt ? g_hw.rt : g_vpad.rt,
+                   PICK(lx), PICK(ly), PICK(rx), PICK(ry));
+    #undef PICK
+    pthread_mutex_unlock(&g_pad_mu);
+}
+static uint16_t xbutton(int b)
+{
+    switch (b) {
+    case SDL_GAMEPAD_BUTTON_SOUTH: return 0x1000; case SDL_GAMEPAD_BUTTON_EAST: return 0x2000;
+    case SDL_GAMEPAD_BUTTON_WEST: return 0x4000; case SDL_GAMEPAD_BUTTON_NORTH: return 0x8000;
+    case SDL_GAMEPAD_BUTTON_BACK: return 0x20; case SDL_GAMEPAD_BUTTON_START: return 0x10;
+    case SDL_GAMEPAD_BUTTON_LEFT_STICK: return 0x40; case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return 0x80;
+    case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return 0x100; case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return 0x200;
+    case SDL_GAMEPAD_BUTTON_DPAD_UP: return 0x1; case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return 0x2;
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return 0x4; case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return 0x8;
+    }
+    return 0;
+}
+static int16_t inv(int16_t v) { return v == -32768 ? 32767 : (int16_t)-v; }
+static void gamepad_event(const SDL_Event *e)
+{
+    switch (e->type) {
+    case SDL_EVENT_GAMEPAD_ADDED:
+        if (!g_pad) { g_pad = SDL_OpenGamepad(e->gdevice.which); w64_log("[android] gamepad %s", g_pad ? SDL_GetGamepadName(g_pad) : "?"); }
+        break;
+    case SDL_EVENT_GAMEPAD_REMOVED:
+        if (g_pad && SDL_GetGamepadID(g_pad) == e->gdevice.which) { SDL_CloseGamepad(g_pad); g_pad = NULL; memset(&g_hw, 0, sizeof g_hw); }
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+        uint16_t m = xbutton(e->gbutton.button);
+        if (e->gbutton.down) g_hw.buttons |= m; else g_hw.buttons &= (uint16_t)~m;
+        break;
+    }
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        int16_t v = e->gaxis.value;
+        switch (e->gaxis.axis) {
+        case SDL_GAMEPAD_AXIS_LEFTX: g_hw.lx = v; break;
+        case SDL_GAMEPAD_AXIS_LEFTY: g_hw.ly = inv(v); break;
+        case SDL_GAMEPAD_AXIS_RIGHTX: g_hw.rx = v; break;
+        case SDL_GAMEPAD_AXIS_RIGHTY: g_hw.ry = inv(v); break;
+        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: g_hw.lt = (uint8_t)(v > 0 ? v >> 7 : 0); break;
+        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: g_hw.rt = (uint8_t)(v > 0 ? v >> 7 : 0); break;
+        }
+        break;
+    }
+    default: return;
+    }
+    pad_publish();
+}
+
+/* ---- the on-screen pad (PadView.java) ---- */
+#include <jni.h>
+void w64_user32_click(int x, int y);
+JNIEXPORT void JNICALL Java_ch_plum_houseparty_HouseActivity_nativeSetPad(JNIEnv *env, jclass cls, jint buttons, jint lt, jint rt,
+                                                                          jint lx, jint ly, jint rx, jint ry)
+{
+    (void)env; (void)cls;
+    pthread_mutex_lock(&g_pad_mu);
+    g_vpad.buttons = (uint16_t)buttons; g_vpad.lt = (uint8_t)lt; g_vpad.rt = (uint8_t)rt;
+    g_vpad.lx = (int16_t)lx; g_vpad.ly = (int16_t)ly; g_vpad.rx = (int16_t)rx; g_vpad.ry = (int16_t)ry;
+    pthread_mutex_unlock(&g_pad_mu);
+    pad_publish();
+}
+static int g_sw, g_sh;
+JNIEXPORT void JNICALL Java_ch_plum_houseparty_HouseActivity_nativeTap(JNIEnv *env, jclass cls, jfloat x, jfloat y)
+{
+    (void)env; (void)cls;
+    w64_user32_click((int)(x * g_sw), (int)(y * g_sh));
+}
 
 /* ---- touch -> mouse ---- */
 #define WM_MOUSEMOVE   0x0200
@@ -168,7 +251,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (chdir(w64_gamedir)) {}
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO)) { w64_log("[android] SDL_Init: %s", SDL_GetError()); return 1; }
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) { w64_log("[android] SDL_Init: %s", SDL_GetError()); return 1; }
     g_win = SDL_CreateWindow("House Party", 0, 0, SDL_WINDOW_FULLSCREEN);
     if (!g_win) { w64_log("[android] SDL_CreateWindow: %s", SDL_GetError()); return 1; }
     SDL_GetWindowSizeInPixels(g_win, &g_sw, &g_sh);
@@ -207,6 +290,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             break;
         case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
             key(&e.key);
+            break;
+        case SDL_EVENT_GAMEPAD_ADDED: case SDL_EVENT_GAMEPAD_REMOVED: case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_UP: case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+            gamepad_event(&e);
             break;
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
             w64_user32_post_input(WM_ACTIVATEAPP, 0, 0);

@@ -298,10 +298,32 @@ static void ReadFile_(CPU *c)
     if (ov && n == 0 && AU(2)) { w64_set_last_error(38 /* ERROR_HANDLE_EOF */); RET(0); }
     RET(1);
 }
+/* W64_LOGTRAP="text": when the game writes a line containing it (its log file), the guest call
+ * stack goes to the runtime log - the first few times. */
+static void logtrap(CPU *c, const void *buf, size_t n)
+{
+    static const char *trap = (const char *)1;
+    static int hits;
+    if (trap == (const char *)1) trap = getenv("W64_LOGTRAP");
+    if (!trap || hits >= 4 || n == 0) return;
+    char b[512]; size_t k = n < sizeof b - 1 ? n : sizeof b - 1;
+    memcpy(b, buf, k); b[k] = 0;
+    if (!strstr(b, trap)) return;
+    hits++;
+    w64_log("[logtrap] %s", b);
+    /* deeper than w64_backtrace: the C# caller sits under Unity's logging and marshalling frames */
+    int k2 = 0;
+    for (uint64_t p = c->rsp; k2 < 64 && p < c->rsp + 0x40000; p += 8) {
+        uint64_t v = rd64(p);
+        w64_module_t *m = w64_module_by_va(v);
+        if (m && v > m->base + 0x1000) { w64_log("[logtrap]   +%#llx %#llx", (unsigned long long)(p - c->rsp), (unsigned long long)v); k2++; }
+    }
+}
 static void WriteFile_(CPU *c)
 {
     fobj_t *o = fobj(A(0));
     if (!o) { w64_set_last_error(ERROR_INVALID_HANDLE); RET(0); }
+    logtrap(c, AP(1), AU(2));
     uint64_t ov = A(4);
     ssize_t n;
     if (o->std) {
