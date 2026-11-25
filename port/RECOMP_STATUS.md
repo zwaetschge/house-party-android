@@ -6,7 +6,7 @@
 | M1 lift | done: HouseParty 403, UnityPlayer 62,218, GameAssembly 167,936, baselib 1,808, lib_burst_generated 2,024, libzipw 789 functions; 0 lift errors |
 | M2 host boot (-batchmode -nographics) | done 2026-11-25: Null gfx device, IL2CPP managed boot, HDRP Medium asset, scenes load/unload, player loop runs 240 s without fault (Galaxy/Vuplex plugins absent -> DllNotFound, handled) |
 | M3 graphics (DXVK) | done 2026-11-25: D3D11 via DXVK native 1.9.2b; content warning + main menu 3D scene render on host (lavapipe) and Tab S8 Ultra (Adreno 730) |
-| M4 Android | playable on the Odin 3 (24 GB, Adreno 830): menu ~50 fps, intro 24-28 fps, house 18-25 fps (main thread CPU-bound), walking/camera/dialogue/menus by touch, music plays (WASAPI peak ~0.4). Tab S8 Ultra (8 GB): reaches the house, swaps (~3 fps), lmkd ends it after minutes |
+| M4 Android | playable on the Odin 3 (24 GB, Adreno 830): menu 57–120 fps, intro 51–60 fps, house 39–44 fps (1280×720 HDRP Medium), walking/camera/dialogue/menus by touch, music plays (WASAPI peak ~0.8, 0 blocks short). Tab S8 Ultra (8 GB): reaches the house, swaps (~3 fps), lmkd ends it after minutes |
 
 ## Fixes that got the headless boot through (2026-11-25)
 
@@ -85,3 +85,17 @@
   Intro scene 30 -> ~90 fps.
 - DXVK: host-visible (staging) allocations no longer dedicated - a vkAllocateMemory per upload showed up
   as ~5 % kgsl ioctls on the main thread.
+- `-O2 -march=armv8.2-a` for lifted code (`tools/build_android_so.sh`, `CMakeLists.txt`).
+- `UnityPlayer/recomp_funcs_0039` removed from `config/o0_host.txt` (compiles at `-O2` in 42 s; previously
+  compiled at `-O0`, costing 12.0 % of the main thread in CommandBuffer/GfxDevice copy loops).
+- `GetLogicalProcessorInformationEx_` (`runtime/src/win_extra.c`): implemented `RelationGroup` (rel == 4),
+  which Unity's CPU-count helper (`0x1809e8870`) queries. Without it, Unity fell back to 1 core (only 1
+  JobQueue worker thread, 2 PhysX workers, main thread spent 20.9 % helping run Cloth/Burst jobs). With it,
+  PhysX spawns 8 workers and Unity spawns 7 active job workers on the Odin 3.
+- `VirtualQuery_` (`runtime/src/k32_sync.c`) fast-pathed via loaded modules + `g_vregs` + hand-rolled hex
+  parser for `/proc/self/maps` fallback (was 1.6 % of main thread in `sscanf`). `SetWaitableTimer_` reuses
+  one persistent thread per timer instead of calling `pthread_create` on every arm.
+- Dropped `-force-gfx-direct` from `android_main.c` default args so Unity's render thread handles
+  D3D11/DXVK submission off the main thread.
+- Measured on Odin 3 (1280×720, HDRP Medium, default args, 0.1.2): main menu 57–120 fps, intro 51–60 fps,
+  living room & hallway in the house **38.9–43.5 fps** (steady ~40 fps), audio clean (0 short blocks).

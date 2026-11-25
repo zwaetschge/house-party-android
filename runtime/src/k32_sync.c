@@ -332,21 +332,40 @@ static void VirtualFree_(CPU *c)
 /* All guest memory stays readable and writable (lifted code never executes guest pages), so a
  * protection change only has to report the previous protection. */
 static void VirtualProtect_(CPU *c) { if (A(3)) wr32(A(3), 0x04 /* PAGE_READWRITE */); RET(1); }
-/* VirtualQuery from /proc/self/maps: a mapping is one committed region (MEM_IMAGE for a lifted
- * module), a gap between mappings is MEM_FREE. Stack-bottom searches (Boehm GC walks down with it
- * until it leaves read/write memory) need gaps to show up as free. */
+/* VirtualQuery: fast path checks loaded modules and VirtualAlloc regions; fallback parses
+ * /proc/self/maps (stack-bottom searches by Boehm GC need gaps to show up as MEM_FREE). */
+static const char *parse_hex(const char *p, uint64_t *out)
+{
+    uint64_t v = 0;
+    int any = 0;
+    for (; *p; p++) {
+        unsigned d;
+        if (*p >= '0' && *p <= '9') d = (unsigned)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f') d = (unsigned)(*p - 'a' + 10);
+        else if (*p >= 'A' && *p <= 'F') d = (unsigned)(*p - 'A' + 10);
+        else break;
+        v = (v << 4) | d;
+        any = 1;
+    }
+    if (!any) return NULL;
+    *out = v;
+    return p;
+}
 static int maps_find(uint64_t a, uint64_t *lo, uint64_t *hi, int *rw)
 {
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return -1;
     char line[512];
     uint64_t prev_hi = 0, l, h;
-    char perm[8];
     int r = 0;
     while (fgets(line, sizeof line, f)) {
-        if (sscanf(line, "%lx-%lx %7s", &l, &h, perm) != 3) continue;
+        const char *p = parse_hex(line, &l);
+        if (!p || *p != '-') continue;
+        p = parse_hex(p + 1, &h);
+        if (!p || *p != ' ') continue;
+        p++;
         if (a < l) { *lo = prev_hi; *hi = l; r = 0; goto done; }     /* in the gap before this mapping */
-        if (a < h) { *lo = l; *hi = h; *rw = (perm[0] == 'r') | ((perm[1] == 'w') << 1); r = 1; goto done; }
+        if (a < h) { *lo = l; *hi = h; *rw = (p[0] == 'r') | ((p[1] == 'w') << 1); r = 1; goto done; }
         prev_hi = h;
     }
     *lo = prev_hi; *hi = 0x800000000000ull; r = 0;
@@ -361,19 +380,34 @@ static void VirtualQuery_(CPU *c)                       /* MEMORY_BASIC_INFORMAT
     if (AU(2) < 48) RET(0);
     memset(mbi, 0, 48);
     uint64_t lo = 0, hi = 0, size, base;
-    int rw = 3, found = maps_find(a, &lo, &hi, &rw);
     uint32_t state, prot, type;
     w64_module_t *m = w64_module_by_va(a);
-    if (found == 1) {
-        state = 0x1000;                                   /* MEM_COMMIT */
-        prot = (rw & 2) ? 0x04 : (rw & 1) ? 0x02 : 0x01;  /* READWRITE / READONLY / NOACCESS */
-        type = m ? 0x1000000 : 0x20000;                   /* MEM_IMAGE / MEM_PRIVATE */
-        base = m ? m->base : lo;
-        size = hi - a;
+    if (m) {
+        state = 0x1000; prot = 0x04; type = 0x1000000;
+        base = m->base; size = (m->base + m->size) - a;
     } else {
-        state = 0x10000; prot = 0x01; type = 0;           /* MEM_FREE */
-        base = 0;
-        size = hi > a ? hi - a : 0x1000;
+        int hit = 0;
+        pthread_mutex_lock(&g_vmu);
+        for (vreg_t *r = g_vregs; r; r = r->next)
+            if (a >= r->base && a < r->base + r->size) { lo = r->base; hi = r->base + r->size; hit = 1; break; }
+        pthread_mutex_unlock(&g_vmu);
+        if (hit) {
+            state = 0x1000; prot = 0x04; type = 0x20000;
+            base = lo; size = hi - a;
+        } else {
+            int rw = 3, found = maps_find(a, &lo, &hi, &rw);
+            if (found == 1) {
+                state = 0x1000;                                   /* MEM_COMMIT */
+                prot = (rw & 2) ? 0x04 : (rw & 1) ? 0x02 : 0x01;  /* READWRITE / READONLY / NOACCESS */
+                type = 0x20000;                                   /* MEM_PRIVATE */
+                base = lo;
+                size = hi - a;
+            } else {
+                state = 0x10000; prot = 0x01; type = 0;           /* MEM_FREE */
+                base = 0;
+                size = hi > a ? hi - a : 0x1000;
+            }
+        }
     }
     memcpy(mbi, &a, 8); memcpy(mbi + 8, &base, 8); memcpy(mbi + 16, &prot, 4);
     memcpy(mbi + 24, &size, 8); memcpy(mbi + 32, &state, 4); memcpy(mbi + 36, &prot, 4); memcpy(mbi + 40, &type, 4);
@@ -1188,21 +1222,37 @@ static void SignalObjectAndWait_(CPU *c)                  /* (signal, wait, ms, 
 }
 static void OpenEventA_(CPU *c) { w64_set_last_error(2); RET(0); }
 
-/* waitable timer = auto/manual event that a host thread sets when due */
-typedef struct { uint64_t h; uint64_t due_ns; uint32_t period; int gen; } wtim_t;
+/* waitable timer = auto/manual event driven by one persistent host thread per timer */
+typedef struct {
+    uint64_t h, due_ns;
+    uint32_t period;
+    int armed, started;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} wtim_t;
 static void *wtimer_main(void *arg)
 {
     wtim_t *t = arg;
-    int gen = t->gen;
+    pthread_mutex_lock(&t->mu);
     for (;;) {
+        while (!t->armed) pthread_cond_wait(&t->cv, &t->mu);
+        uint64_t due = t->due_ns;
         uint64_t now = w64_now_ns();
-        if (t->due_ns > now) { uint64_t d = t->due_ns - now; struct timespec ts = { (time_t)(d / 1000000000ull), (long)(d % 1000000000ull) }; nanosleep(&ts, NULL); }
-        if (gen != t->gen) break;
-        wobj_t *o = wobj(t->h);
-        if (!o) break;
+        if (due > now) {
+            struct timespec ts = { (time_t)(due / 1000000000ull), (long)(due % 1000000000ull) };
+            pthread_cond_timedwait(&t->cv, &t->mu, &ts);
+            if (!t->armed || t->due_ns != due) continue;
+            if (w64_now_ns() < due) continue;
+        }
+        uint32_t period = t->period;
+        if (period) t->due_ns = due + (uint64_t)period * 1000000ull;
+        else t->armed = 0;
+        uint64_t h = t->h;
+        pthread_mutex_unlock(&t->mu);
+        wobj_t *o = wobj(h);
+        if (!o) return NULL;
         pthread_mutex_lock(&g_wmu); o->signaled = 1; pthread_cond_broadcast(&g_wcv); pthread_mutex_unlock(&g_wmu);
-        if (!t->period) break;
-        t->due_ns += (uint64_t)t->period * 1000000ull;
+        pthread_mutex_lock(&t->mu);
     }
     return NULL;
 }
@@ -1213,6 +1263,9 @@ static void create_wtimer(CPU *c, int manual)
     o->kind = H_EVENT; o->manual = manual;
     uint64_t h = w64_handle_new(H_EVENT, o);
     wtim_t *t = calloc(1, sizeof *t); t->h = h;
+    pthread_mutex_init(&t->mu, NULL);
+    pthread_condattr_t ca; pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&t->cv, &ca); pthread_condattr_destroy(&ca);
     g_wtims[(h / 4) & 255] = t;
     RET(h);
 }
@@ -1226,16 +1279,23 @@ static void SetWaitableTimer_(CPU *c)
     if (!t || t->h != A(0) || !o) RET(0);
     int64_t due = (int64_t)rd64(A(1));
     pthread_mutex_lock(&g_wmu); o->signaled = 0; pthread_mutex_unlock(&g_wmu);
-    t->gen++;
-    uint64_t now = w64_now_ns();
-    if (due < 0) t->due_ns = now + (uint64_t)(-due) * 100ull;
+    uint64_t now = w64_now_ns(), target;
+    if (due < 0) target = now + (uint64_t)(-due) * 100ull;
     else {
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
         int64_t ft_now = 116444736000000000ll + (int64_t)ts.tv_sec * 10000000ll + ts.tv_nsec / 100;
-        t->due_ns = now + (due > ft_now ? (uint64_t)(due - ft_now) * 100ull : 0);
+        target = now + (due > ft_now ? (uint64_t)(due - ft_now) * 100ull : 0);
     }
+    pthread_mutex_lock(&t->mu);
+    t->due_ns = target;
     t->period = AU(2);
-    pthread_t th; pthread_create(&th, NULL, wtimer_main, t); pthread_detach(th);
+    t->armed = 1;
+    if (!t->started) {
+        t->started = 1;
+        pthread_t th; pthread_create(&th, NULL, wtimer_main, t); pthread_detach(th);
+    }
+    pthread_cond_signal(&t->cv);
+    pthread_mutex_unlock(&t->mu);
     RET(1);
 }
 

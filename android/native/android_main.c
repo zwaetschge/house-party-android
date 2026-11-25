@@ -329,10 +329,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     snprintf(scr, sizeof scr, "%dx%d", g_sw, g_sh);
     setenv("W64_SCREEN", scr, 1);
     /* Unity: a borderless window of the surface size (its full-screen path computed a 1x1 resolution
-     * here), rendering on the main thread (no graphics jobs) */
+     * here), with Unity's render thread active so D3D11/DXVK submission runs off the main thread */
     if (!getenv("W64_ARGS")) {
         static char args[512];
-        snprintf(args, sizeof args, "-force-gfx-direct -screen-fullscreen 0 -popupwindow -screen-width %d -screen-height %d "
+        snprintf(args, sizeof args, "-screen-fullscreen 0 -popupwindow -screen-width %d -screen-height %d "
                  "-logFile C:\\Users\\Player\\player.log", g_sw, g_sh);
         setenv("W64_ARGS", args, 1);
     }

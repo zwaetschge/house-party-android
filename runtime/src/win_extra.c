@@ -399,27 +399,35 @@ static void GetLogicalProcessorInformation_(CPU *c)
     for (int i = 0; i < n; i++) { uint64_t m = 1ull << i; memcpy(b + 32 * i, &m, 8); }   /* Relationship 0 = core */
     RET(1);
 }
-/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: cores (48 bytes each) + one package */
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: cores (48 B), package (48 B), group (80 B) */
 static void GetLogicalProcessorInformationEx_(CPU *c)
 {
     uint32_t rel = AU(0);
     int n = ncpu();
-    int want_core = rel == 0 || rel == 0xFFFF, want_pkg = rel == 3 || rel == 0xFFFF;
-    uint32_t need = (uint32_t)((want_core ? n : 0) + (want_pkg ? 1 : 0)) * 48, have = rd32(A(2));
+    int want_core = rel == 0 || rel == 0xFFFF, want_pkg = rel == 3 || rel == 0xFFFF, want_grp = rel == 4 || rel == 0xFFFF;
+    uint32_t need = (uint32_t)((want_core ? n : 0) + (want_pkg ? 1 : 0)) * 48u + (want_grp ? 80u : 0u), have = rd32(A(2));
     wr32(A(2), need);
     if (!A(1) || have < need) { w64_set_last_error(122); RET(0); }
     uint8_t *b = AP(1);
     memset(b, 0, need);
-    int k = 0;
-    for (int i = 0; want_core && i < n; i++, k++) {
-        uint8_t *e = b + 48 * k;
+    uint8_t *p = b;
+    for (int i = 0; want_core && i < n; i++, p += 48) {
         uint32_t r = 0, sz = 48; uint16_t gc = 1; uint64_t m = 1ull << i;
-        memcpy(e, &r, 4); memcpy(e + 4, &sz, 4); memcpy(e + 8 + 22, &gc, 2); memcpy(e + 8 + 24, &m, 8);
+        memcpy(p, &r, 4); memcpy(p + 4, &sz, 4); memcpy(p + 8 + 22, &gc, 2); memcpy(p + 8 + 24, &m, 8);
     }
     if (want_pkg) {
-        uint8_t *e = b + 48 * k;
         uint32_t r = 3, sz = 48; uint16_t gc = 1; uint64_t m = (n >= 64 ? ~0ull : (1ull << n) - 1);
-        memcpy(e, &r, 4); memcpy(e + 4, &sz, 4); memcpy(e + 8 + 22, &gc, 2); memcpy(e + 8 + 24, &m, 8);
+        memcpy(p, &r, 4); memcpy(p + 4, &sz, 4); memcpy(p + 8 + 22, &gc, 2); memcpy(p + 8 + 24, &m, 8);
+        p += 48;
+    }
+    if (want_grp) {
+        uint32_t r = 4, sz = 80; uint16_t g1 = 1; uint8_t nb = (uint8_t)n;
+        uint64_t m = (n >= 64 ? ~0ull : (1ull << n) - 1);
+        memcpy(p, &r, 4); memcpy(p + 4, &sz, 4);
+        memcpy(p + 8, &g1, 2); memcpy(p + 10, &g1, 2);
+        p[0x20] = nb; p[0x21] = nb;
+        memcpy(p + 0x48, &m, 8);
+        p += 80;
     }
     RET(1);
 }

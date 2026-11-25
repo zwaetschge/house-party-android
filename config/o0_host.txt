@@ -2,7 +2,6 @@
 GameAssembly/recomp_funcs_0175
 GameAssembly/recomp_funcs_0371
 GameAssembly/recomp_funcs_0392
-UnityPlayer/recomp_funcs_0039
 UnityPlayer/recomp_funcs_0085
 UnityPlayer/recomp_funcs_0104
 UnityPlayer/recomp_funcs_0106

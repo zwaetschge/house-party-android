@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.22)
 project(hprecomp C CXX)
 set(ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 set(GEN_DIR "${ROOT}/gen" CACHE PATH "generated code: <GEN_DIR>/<Module>/recomp_*.c")
-set(GUEST_OPT "-O1" CACHE STRING "optimisation for generated code")
+set(GUEST_OPT "-O2;-march=armv8.2-a" CACHE STRING "optimisation for generated code")
 set(DXVK_SOURCE "${ROOT}/build/dxvk-src" CACHE PATH "DXVK prepared by gfx/dxvk/prepare.py + shaders.py")
 
 # SDL3 (shared: SDLActivity loads libSDL3.so itself)
