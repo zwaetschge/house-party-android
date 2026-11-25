@@ -543,9 +543,20 @@ static void GetKeyState_(CPU *c) { int vk = AI(0) & 0xFF; RET((uint16_t)(g_keys[
 static void GetAsyncKeyState_(CPU *c) { int vk = AI(0) & 0xFF; RET((uint16_t)(g_keys[vk] ? 0x8000 : 0)); }
 static void GetCursorPos_(CPU *c) { int32_t *p = AP(0); p[0] = g_mx; p[1] = g_my; RET(1); }
 static void SetCursorPos_(CPU *c) { g_mx = AI(0); g_my = AI(1); RET(1); }
-static void ClipCursor_(CPU *c) { RET(1); }
-static void SetCursor_(CPU *c) { RET(0); }
-static void ShowCursor_(CPU *c) { static int n; n += AI(0) ? 1 : -1; RET((uint32_t)n); }
+/* Cursor state as the game sets it (ShowCursor count, SetCursor(NULL), ClipCursor): the Android
+ * front end hides the on-screen pad while the game shows a mouse cursor (menus, dialogue) and
+ * shows it while the cursor is hidden or locked (walking around). */
+static int g_show_count, g_cursor_null, g_clipped;
+static void cursor_changed(void)
+{
+    static int last = -1;
+    int v = g_show_count >= 0 && !g_cursor_null && !g_clipped;
+    if (v != last) { last = v; w64_log("[user32] cursor %s (show %d, null %d, clip %d)", v ? "shown" : "hidden", g_show_count, g_cursor_null, g_clipped); }
+}
+int w64_user32_cursor_shown(void) { return g_show_count >= 0 && !g_cursor_null && !g_clipped; }
+static void ClipCursor_(CPU *c) { g_clipped = A(0) != 0; cursor_changed(); RET(1); }
+static void SetCursor_(CPU *c) { static uint64_t prev; uint64_t p = prev; prev = A(0); g_cursor_null = A(0) == 0; cursor_changed(); RET(p); }
+static void ShowCursor_(CPU *c) { g_show_count += AI(0) ? 1 : -1; cursor_changed(); RET((uint32_t)g_show_count); }
 static void TrackMouseEvent_(CPU *c) { RET(1); }
 static void GetKeyboardLayout_(CPU *c) { RET(0x04090409ull); }
 static void GetKeyboardLayoutNameW_(CPU *c) { utf8_to_w16("00000409", (uint16_t *)AP(0), 9); RET(1); }

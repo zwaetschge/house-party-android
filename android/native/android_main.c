@@ -164,6 +164,22 @@ JNIEXPORT void JNICALL Java_ch_plum_houseparty_HouseActivity_nativeSetPad(JNIEnv
     pad_publish();
 }
 static int g_sw, g_sh;
+/* camera drags on the touch screen: relative mouse motion (raw input), in render pixels */
+JNIEXPORT void JNICALL Java_ch_plum_houseparty_HouseActivity_nativeLook(JNIEnv *env, jclass cls, jfloat dx, jfloat dy)
+{
+    (void)env; (void)cls;
+    static float rx, ry;                      /* keep the fractions */
+    rx += dx * (float)g_sw; ry += dy * (float)g_sh;
+    int ix = (int)rx, iy = (int)ry;
+    rx -= (float)ix; ry -= (float)iy;
+    if (ix || iy) w64_user32_raw_mouse(ix, iy, 0, 0);
+}
+int w64_user32_cursor_shown(void);
+JNIEXPORT jboolean JNICALL Java_ch_plum_houseparty_HouseActivity_nativeCursorShown(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return w64_user32_cursor_shown() ? JNI_TRUE : JNI_FALSE;
+}
 static void *tap_thread(void *arg)
 {
     intptr_t v = (intptr_t)arg;

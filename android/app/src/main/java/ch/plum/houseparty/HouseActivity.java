@@ -29,6 +29,8 @@ public class HouseActivity extends SDLActivity {
     static native void nativeSetPad(int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
     /** A click at a relative position of the game surface. */
     static native void nativeTap(float x, float y);
+    static native void nativeLook(float dx, float dy);       // relative mouse motion, fractions of the view
+    static native boolean nativeCursorShown();
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);

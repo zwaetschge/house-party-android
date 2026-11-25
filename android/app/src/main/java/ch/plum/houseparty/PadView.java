@@ -11,9 +11,11 @@ import android.view.View;
 
 /**
  * On-screen gamepad over the game surface. It drives the same XInput pad as a real controller
- * (HouseActivity.nativeSetPad): left stick (move), right stick area (camera), A/B/X/Y, shoulder
- * buttons and triggers, Back/Start. Touches that hit none of the controls are not consumed, so
- * they reach the game surface below as mouse clicks. The "Pad" chip hides or shows the controls.
+ * (HouseActivity.nativeSetPad): left stick (move), A/B/X/Y, shoulder buttons and triggers,
+ * Back/Start. Drags in the right part of the screen turn the camera like a mouse
+ * (HouseActivity.nativeLook), short taps there are clicks. Touches that hit none of the controls
+ * reach the game surface below as mouse input. While the game shows a mouse cursor (menus,
+ * dialogue) the controls step aside; the "Pad" chip hides or shows them for good.
  */
 public class PadView extends View {
     static final int A = 0x1000, B = 0x2000, X = 0x4000, Y = 0x8000, LB = 0x100, RB = 0x200,
@@ -31,9 +33,27 @@ public class PadView extends View {
         new Btn("A", A, true), new Btn("B", B, true), new Btn("X", X, true), new Btn("Y", Y, true),
         new Btn("LB", LB, false), new Btn("RB", RB, false), new Btn("LT", LT, false), new Btn("RT", RT, false),
         new Btn("Back", BACK, false), new Btn("Start", START, false),
+        new Btn("LS", LS, true), new Btn("RS", RS, true),
     };
     private final RectF toggle = new RectF();
-    private boolean shown = true;
+    private boolean shown = true, autoHidden = false;
+    private float lookX, lookY;
+    static final float LOOK_GAIN = 1.0f;                        // mouse pixels per touch pixel (render scale)
+    private final Runnable cursorPoll = new Runnable() {
+        @Override public void run() {
+            boolean hide;
+            try { hide = HouseActivity.nativeCursorShown(); } catch (UnsatisfiedLinkError e) { hide = false; }
+            if (hide != autoHidden) {
+                autoHidden = hide;
+                if (hide) release();
+                invalidate();
+            }
+            postDelayed(this, 250);
+        }
+    };
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); post(cursorPoll); }
+    @Override protected void onDetachedFromWindow() { removeCallbacks(cursorPoll); super.onDetachedFromWindow(); }
+    private boolean active() { return shown && !autoHidden; }
     // pointer id -> what it holds: -1 left stick, -2 right stick, -3 toggle, else button index
     private final SparseArray<Integer> owner = new SparseArray<>();
     private float stickCx, stickCy, stickR, lx, ly, rx, ry, rsX0, rsY0;
@@ -65,6 +85,9 @@ public class PadView extends View {
         btns[7].r.set(w - u * 0.6f - sw, h - u * 7.8f, w - u * 0.6f, h - u * 7.8f + sh); // RT
         btns[8].r.set(w / 2f - u * 2.6f, u * 0.4f, w / 2f - u * 0.4f, u * 1.2f);         // Back
         btns[9].r.set(w / 2f + u * 0.4f, u * 0.4f, w / 2f + u * 2.6f, u * 1.2f);         // Start
+        float sb = u * 0.55f;                                                      // stick clicks
+        btns[10].r.set(stickCx + stickR * 1.15f - sb, stickCy - stickR * 1.05f - sb, stickCx + stickR * 1.15f + sb, stickCy - stickR * 1.05f + sb);
+        btns[11].r.set(cx - d * 2.3f - sb, cy + d - sb, cx - d * 2.3f + sb, cy + d + sb);   // RS: grab
         toggle.set(w - u * 2.0f, u * 0.4f, w - u * 0.4f, u * 1.2f);
         text.setTextSize(u * 0.45f);
     }
@@ -74,7 +97,7 @@ public class PadView extends View {
         cv.drawRoundRect(toggle, 12, 12, fill);
         cv.drawRoundRect(toggle, 12, 12, stroke);
         cv.drawText(shown ? "Pad ✕" : "Pad", toggle.centerX(), toggle.centerY() + text.getTextSize() / 3, text);
-        if (!shown) return;
+        if (!active()) return;
         fill.setColor(Color.argb(60, 255, 255, 255));
         cv.drawCircle(stickCx, stickCy, stickR, fill);
         cv.drawCircle(stickCx, stickCy, stickR, stroke);
@@ -91,7 +114,7 @@ public class PadView extends View {
 
     private int hit(float x, float y) {
         if (toggle.contains(x, y)) return -3;
-        if (!shown) return Integer.MIN_VALUE;
+        if (!active()) return Integer.MIN_VALUE;
         float dx = x - stickCx, dy = y - stickCy;
         if (dx * dx + dy * dy < stickR * stickR * 2.2f) return -1;
         for (int i = 0; i < btns.length; i++) {
@@ -111,7 +134,7 @@ public class PadView extends View {
             if (h == Integer.MIN_VALUE) return a != MotionEvent.ACTION_DOWN || owner.size() > 0;   // not ours: to the game
             if (h == -3) { shown = !shown; release(); invalidate(); return true; }
             owner.put(id, h);
-            if (h == -2) { rsX0 = e.getX(idx); rsY0 = e.getY(idx); rsT0 = e.getEventTime(); rsMoved = false; }
+            if (h == -2) { rsX0 = lookX = e.getX(idx); rsY0 = lookY = e.getY(idx); rsT0 = e.getEventTime(); rsMoved = false; }
             if (h >= 0) held |= btns[h].bits;
             move(e);
             return true;
@@ -126,7 +149,6 @@ public class PadView extends View {
             if (h != null) {
                 if (h == -1) { lx = 0; ly = 0; }
                 if (h == -2) {
-                    rx = 0; ry = 0;
                     // a short tap in the camera area is a click for the game (menus, dialogue)
                     if (!rsMoved && e.getEventTime() - rsT0 < 300)
                         HouseActivity.nativeTap(e.getX(idx) / getWidth(), e.getY(idx) / getHeight());
@@ -151,10 +173,9 @@ public class PadView extends View {
                 if (m > 1) { dx /= m; dy /= m; }
                 lx = dx; ly = -dy;
             } else if (h == -2) {
-                float s = stickR * 1.2f, dx = (x - rsX0) / s, dy = (y - rsY0) / s, m = (float) Math.hypot(dx, dy);
-                if (m > 0.12f) rsMoved = true;
-                if (m > 1) { dx /= m; dy /= m; }
-                rx = dx; ry = -dy;
+                if (Math.hypot(x - rsX0, y - rsY0) > stickR * 0.15f) rsMoved = true;
+                if (rsMoved) HouseActivity.nativeLook((x - lookX) * LOOK_GAIN / getWidth(), (y - lookY) * LOOK_GAIN / getHeight());
+                lookX = x; lookY = y;
             }
         }
         send();
