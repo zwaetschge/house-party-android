@@ -15,7 +15,10 @@ import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Enumeration;
 import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Copies the player's own House Party installation (GOG folder) into the app's storage.
@@ -165,6 +168,62 @@ final class GameImporter {
         } catch (Exception e) {
             return new Result(false, "Import fehlgeschlagen: " + e.getMessage());
         }
+    }
+
+    /** A Plum Hub data pack (ZIP of the game folder) lying in dir, or null. */
+    static File findPack(File dir) {
+        File[] fs = dir == null ? null : dir.listFiles();
+        if (fs == null) return null;
+        for (File f : fs)
+            if (f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".zip") && !f.getName().endsWith(".part")) return f;
+        return null;
+    }
+
+    /** Unpacks a data pack into dest (modules first, checked by SHA-256); the ZIP is deleted afterwards
+     *  so the game data does not take the space twice. */
+    Result extractPack(File zip) {
+        try (ZipFile z = new ZipFile(zip)) {
+            List<ZipEntry> es = new ArrayList<>();
+            for (Enumeration<? extends ZipEntry> en = z.entries(); en.hasMoreElements(); ) {
+                ZipEntry e = en.nextElement();
+                String rel = e.getName();
+                if (e.isDirectory() || rel.contains("..") || rel.startsWith("/") || skipped(rel)) continue;
+                es.add(e);
+            }
+            if (z.getEntry("HouseParty.exe") == null)
+                return new Result(false, zip.getName() + " enthält kein HouseParty.exe.");
+            es.sort((a, b) -> Integer.compare(order(a.getName()), order(b.getName())));
+            total = 0;
+            long need = 0;
+            for (ZipEntry e : es) {
+                total += e.getSize();
+                File f = new File(dest, e.getName());
+                if (!(f.isFile() && f.length() == e.getSize())) need += e.getSize();
+            }
+            if (need > freeBytes(dest) - (500L << 20))
+                return new Result(false, String.format(Locale.ROOT, "Zu wenig freier Speicher zum Entpacken: %.1f GB nötig, %.1f GB frei.", need / 1e9, freeBytes(dest) / 1e9));
+            t0 = System.nanoTime(); done = 0;
+            for (ZipEntry e : es) {
+                if (cancelled) return new Result(false, "Entpacken abgebrochen.");
+                String rel = e.getName();
+                File out = new File(dest, rel);
+                if (out.isFile() && out.length() == e.getSize()) { done += e.getSize(); tick(rel); }
+                else try (InputStream in = z.getInputStream(e)) { copy(in, out, rel); }
+                String want = moduleHash(rel);
+                if (want != null) {
+                    String h = sha256(out);
+                    if (!h.equals(want)) {
+                        out.delete();
+                        return new Result(false, rel + " stammt aus einer anderen Spielversion (SHA-256 " + h.substring(0, 12) + "…).");
+                    }
+                }
+            }
+        } catch (Exception e) {
+            return new Result(false, "Entpacken fehlgeschlagen: " + e.getMessage());
+        }
+        if (!installed(dest)) return new Result(false, "Das Datenpaket ist unvollständig.");
+        zip.delete();
+        return new Result(true, String.format(Locale.ROOT, "Datenpaket entpackt: %.2f GB.", total / 1e9));
     }
 
     private static String moduleHash(String rel) {

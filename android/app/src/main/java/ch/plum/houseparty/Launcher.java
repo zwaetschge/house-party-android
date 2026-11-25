@@ -135,6 +135,8 @@ public class Launcher extends Activity {
 
     private void refresh() {
         boolean ok = GameImporter.installed(gameDir(this));
+        File pack = ok ? null : GameImporter.findPack(obbDir(this));
+        if (pack != null && importer == null) { unpack(pack); return; }
         play.setEnabled(ok);
         if (ok) {
             status.setText(String.format(Locale.ROOT, "Spieldaten gefunden (%s).",
@@ -142,6 +144,30 @@ public class Launcher extends Activity {
         } else {
             status.setText("Noch keine Spieldaten. Bitte importieren.");
         }
+    }
+
+    /** Plum Hub delivers the game data as one ZIP in the OBB folder: unpack it there. */
+    private void unpack(File pack) {
+        play.setEnabled(false);
+        importBtn.setEnabled(false);
+        bar.setVisibility(View.VISIBLE);
+        importer = new GameImporter(getContentResolver(), obbDir(this), (file, done, total, bps) -> ui.post(() -> {
+            bar.setProgress(total > 0 ? (int) (done * 1000 / total) : 0);
+            status.setText(String.format(Locale.ROOT, "Entpacke Datenpaket: %s … %.2f / %.2f GB%s", file, done / 1e9, total / 1e9,
+                    bps > 0 ? String.format(Locale.ROOT, " (%.0f MB/s)", bps / 1e6) : ""));
+        }));
+        final GameImporter imp = importer;
+        new Thread(() -> {
+            GameImporter.Result r = imp.extractPack(pack);
+            ui.post(() -> {
+                importer = null;
+                bar.setVisibility(View.GONE);
+                importBtn.setEnabled(true);
+                boolean ok = GameImporter.installed(gameDir(this));
+                play.setEnabled(ok);
+                status.setText(ok ? r.message + " Bereit zum Spielen." : r.message);
+            });
+        }, "unpack").start();
     }
 
     private void startGame() {
