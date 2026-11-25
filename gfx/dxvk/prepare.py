@@ -178,6 +178,7 @@ HOOKS = ('#include <cstdint>\n'
 SW = "src/d3d11/d3d11_swapchain.cpp"
 replace(SW, '#include "d3d11_swapchain.h"\n', '#include "d3d11_swapchain.h"\n' + HOOKS, 1)
 replace(SW, '      throw DxvkError("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT not supported on this platform.");',
+        '      if (const char* hpMin = getenv("HP_FRAME_LATENCY")) m_frameLatency = std::max<uint32_t>(m_frameLatency, uint32_t(std::atoi(hpMin)));\n'
         '      m_frameLatencyEvent = hp_dxvk_sem_create(m_frameLatency ? m_frameLatency : 1, 16);')
 replace(SW, '  void D3D11SwapChain::DestroyFrameLatencyEvent() {\n#ifndef DXVK_NATIVE\n    CloseHandle(m_frameLatencyEvent);\n#endif',
         '  void D3D11SwapChain::DestroyFrameLatencyEvent() {\n#ifndef DXVK_NATIVE\n    CloseHandle(m_frameLatencyEvent);\n#else\n'
@@ -304,6 +305,18 @@ replace(DS, '#include "dxgi_swapchain.h"\n', '#include "dxgi_swapchain.h"\n\next
 replace(DS, "    pStats->PresentRefreshCount = 0;\n    pStats->SyncRefreshCount = 0;\n#ifdef _WIN32\n    QueryPerformanceCounter(&pStats->SyncQPCTime);\n#endif\n",
         "    pStats->PresentRefreshCount = m_presentCount;\n    pStats->SyncRefreshCount = m_presentCount;\n#ifdef _WIN32\n    QueryPerformanceCounter(&pStats->SyncQPCTime);\n#else\n"
         "    pStats->SyncQPCTime.QuadPart = int64_t(w64_qpc());\n#endif\n")
+
+# ---- SetMaximumFrameLatency on the waitable object --------------------------------------------
+# DXVK native raised the waitable semaphore only on Windows: when Unity asked for 2 queued frames
+# after creating the swap chain the guest still waited for every frame to be presented before
+# starting the next (CPU and GPU each ~30 % busy on the Odin 3). The runtime semaphore is raised
+# now; HP_FRAME_LATENCY sets a minimum.
+replace(SW, "#ifdef _WIN32\n    if (m_frameLatencyEvent) {\n      // Windows DXGI does not seem to handle the case where the new maximum\n",
+        "    if (const char* hpMin = getenv(\"HP_FRAME_LATENCY\"))\n      MaxLatency = std::max<UINT>(MaxLatency, UINT(std::atoi(hpMin)));\n"
+        "    Logger::warn(str::format(\"hp: SetMaximumFrameLatency \", MaxLatency, \" (was \", m_frameLatency, \")\"));\n"
+        "#ifndef _WIN32\n    if (m_frameLatencyEvent && MaxLatency > m_frameLatency) {\n"
+        "      for (UINT i = m_frameLatency; i < MaxLatency; i++)\n        hp_dxvk_sem_release(m_frameLatencyEvent);\n    }\n#endif\n"
+        "#ifdef _WIN32\n    if (m_frameLatencyEvent) {\n      // Windows DXGI does not seem to handle the case where the new maximum\n")
 
 CH = "src/d3d11/d3d11_context_imm.h"
 replace(CH, '#ifndef DXVK_NATIVE\n#include "../util/sync/sync_signal.h"\n#endif', '#include "../util/sync/sync_signal.h"')

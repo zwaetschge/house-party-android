@@ -6,7 +6,7 @@
 | M1 lift | done: HouseParty 403, UnityPlayer 62,218, GameAssembly 167,936, baselib 1,808, lib_burst_generated 2,024, libzipw 789 functions; 0 lift errors |
 | M2 host boot (-batchmode -nographics) | done 2026-11-25: Null gfx device, IL2CPP managed boot, HDRP Medium asset, scenes load/unload, player loop runs 240 s without fault (Galaxy/Vuplex plugins absent -> DllNotFound, handled) |
 | M3 graphics (DXVK) | done 2026-11-25: D3D11 via DXVK native 1.9.2b; content warning + main menu 3D scene render on host (lavapipe) and Tab S8 Ultra (Adreno 730) |
-| M4 Android | in progress: main menu, New Game, intro, house loading and the first in-game scene run on the Tab S8 Ultra (8 GB); the game needs ~7 GB there (heavy swap, ~3 fps) and gets killed by lmkd after a few minutes in game. Next: Odin 3 (24 GB). Open: tiny in-game dialogue box, audio unverified |
+| M4 Android | playable on the Odin 3 (24 GB, Adreno 830): menu ~50 fps, intro 24-28 fps, house 18-25 fps (main thread CPU-bound), walking/camera/dialogue/menus by touch, music plays (WASAPI peak ~0.4). Tab S8 Ultra (8 GB): reaches the house, swaps (~3 fps), lmkd ends it after minutes |
 
 ## Fixes that got the headless boot through (2026-11-25)
 
@@ -55,3 +55,17 @@
   `HP_RESLOG=1|2` (live D3D11 resources by kind, 2 = every target >= 2 MB), `HP_MEMLOG=1` (DXVK device
   memory), `W64_ALLOCLOG=<bytes>` (VirtualAlloc regions with guest callers), `[exc]` log lines (IL2CPP
   exception class + message; first 25, then every 500th), `W64_WATCH`/`W64_PROF` thread states/samples.
+
+## 2026-11-25: playable on the Odin 3
+
+- UI pop-ins (settings menu "did not open", dialogue box a few pixels tall): Unity's unscaled clock comes
+  from `IDXGISwapChain::GetFrameStatistics`; DXVK native left `SyncQPCTime` unset, so unscaledTime froze and
+  every EekUICanvas inflate animation stayed at ~0 scale. SyncQPCTime = the guest QPC clock now. Found with
+  `W64_PEEK` on Unity's TimeManager (icall table in UnityPlayer: names at 0x1818db7a0, functions 16 bytes
+  before, same index).
+- Frame pacing: DXVK native ignored `SetMaximumFrameLatency` for the waitable object (semaphore raised only
+  on Windows); Unity asks for 2, got 1, and CPU and GPU ran strictly one after the other (both ~30 % busy).
+  Menu 17-24 -> 50 fps, intro 19 -> 24-28 fps.
+- Touch: right-half drags are mouse motion (camera), the pad hides while the game shows a cursor, LS/RS.
+- Unity's render thread (no -force-gfx-direct) works but was not faster; the house is bound by the main
+  thread (100 % of a core) - next: optimisation of the lifted code.
