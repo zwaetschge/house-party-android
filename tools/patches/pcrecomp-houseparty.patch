@@ -188,7 +188,7 @@ index ee47c89..4dc1d54 100644
      # Stored code pointers first: these are entries the disassembler could not
      # have found, and adding them before the closure loop means their own
 diff --git a/tools/lift/lift64_cpu.py b/tools/lift/lift64_cpu.py
-index 7bbe9ab..553a830 100644
+index 7bbe9ab..bce7c6b 100644
 --- a/tools/lift/lift64_cpu.py
 +++ b/tools/lift/lift64_cpu.py
 @@ -183,7 +183,7 @@ SSE64_EXTRA = (
@@ -243,7 +243,7 @@ index 7bbe9ab..553a830 100644
  class Lifter:
      def __init__(self, image_size, read_va=None, image_base=None):
          self.image_lo = IMAGE_BASE if image_base is None else image_base
-@@ -477,6 +504,177 @@ class Lifter:
+@@ -477,6 +504,179 @@ class Lifter:
              'jrcxz': '(c->rcx == 0)', 'jecxz': '(R32(c->rcx) == 0)',
          }.get(m)
  
@@ -376,7 +376,9 @@ index 7bbe9ab..553a830 100644
 +            fld, n128, base128 = PUNPCK[m]
 +            n = lanes[fld] // 2
 +            base = 0 if base128 == 0 else n
-+            out = ['{ XMM _d = c->mm[%d], _s = %s;' % (k, self._mv(insn, s))]
++            # the low forms read m32, not m64 (an 8-byte read can cross into an unmapped page)
++            src = ('rdmm32(%s)' % self.addr_expr(insn, s)) if (base == 0 and s.type == X86_OP_MEM) else self._mv(insn, s)
++            out = ['{ XMM _d = c->mm[%d], _s = %s;' % (k, src)]
 +            for i in range(n):
 +                out.append(' c->mm[%d].%s[%d] = _d.%s[%d];' % (k, fld, 2 * i, fld, base + i))
 +                out.append(' c->mm[%d].%s[%d] = _s.%s[%d];' % (k, fld, 2 * i + 1, fld, base + i))
@@ -421,7 +423,7 @@ index 7bbe9ab..553a830 100644
      # ---- SSE --------------------------------------------------------------
      def _is_xmm(self, op):
          return op.type == X86_OP_REG and self.rname(op.reg).startswith('xmm')
-@@ -594,6 +792,17 @@ class Lifter:
+@@ -594,6 +794,17 @@ class Lifter:
              out.append(' }')
              return [''.join(out)]
  
@@ -439,7 +441,7 @@ index 7bbe9ab..553a830 100644
          if m == 'pmaddwd':
              k = self._xi(d)
              out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
-@@ -821,6 +1030,16 @@ class Lifter:
+@@ -821,6 +1032,16 @@ class Lifter:
              rd_ = self._sd if wide else self._ss
              return ['%s = %s(%s);' % (rd_(insn, d), 'sqrt' if wide else 'sqrtf',
                                        rd_(insn, s))]
@@ -456,7 +458,20 @@ index 7bbe9ab..553a830 100644
          if m == 'sqrtps':
              n = self._xi(d)
              body = ' '.join('c->xmm[%d].f32[%d] = sqrtf(_s.f32[%d]);' % (n, i, i)
-@@ -961,6 +1180,13 @@ class Lifter:
+@@ -850,8 +1071,11 @@ class Lifter:
+             return ['sse_compare(c, %s, %s);' % (rd_(insn, d), rd_(insn, s))]
+ 
+         # ---- compares that write a mask ----
++        # SSE_CMP_RE (shared with the 32-bit lifter) matches the packed forms too; they are the
++        # PACKED_CMP_RE branch below - taking them here computed lane 0 only (House Party's
++        # animation got non-unit quaternions from every cmpps mask).
+         mm = SSE_CMP_RE.match(m)
+-        if mm:
++        if mm and mm.group(2) in ('ss', 'sd'):
+             pred, width = mm.group(1), mm.group(2)
+             wide = width == 'sd'
+             rd_ = self._sd if wide else self._ss
+@@ -961,6 +1185,13 @@ class Lifter:
                                  % (n, i, i))
              return ['{ XMM _s = %s; %s }' % (self._xm(insn, s), ' '.join(body))]
  
@@ -470,7 +485,7 @@ index 7bbe9ab..553a830 100644
          if m == 'cvtdq2pd':
              # Two ints from the LOW 64 bits, two doubles out.
              n = self._xi(d)
-@@ -1006,8 +1232,36 @@ class Lifter:
+@@ -1006,8 +1237,36 @@ class Lifter:
          ea = insn.address
          nxt = insn.address + insn.size
  
@@ -508,7 +523,7 @@ index 7bbe9ab..553a830 100644
  
          # An F3/F2 prefix is only a REP on a string instruction. On anything
          # else it is a hint, and the one that matters is `repz ret` (F3 C3) -
-@@ -1025,8 +1279,22 @@ class Lifter:
+@@ -1025,8 +1284,22 @@ class Lifter:
          def sz0():
              return ops[0].size
  
@@ -533,7 +548,7 @@ index 7bbe9ab..553a830 100644
          if m[0] == 'f' and m not in ('fs',):
              return [_todo(ea, '%s %s (x87 not modelled)' % (m, insn.op_str))]
  
-@@ -1141,6 +1409,11 @@ class Lifter:
+@@ -1141,6 +1414,11 @@ class Lifter:
              fn = {'shl': 'op_shl', 'sal': 'op_shl', 'shr': 'op_shr', 'sar': 'op_sar'}[m]
              return [self.dst_write(insn, d, '%s(c, %s, %s, %d)'
                                     % (fn, self._read_dst(insn, d), cnt, d.size))]
@@ -545,7 +560,26 @@ index 7bbe9ab..553a830 100644
          if m in ('rol', 'ror'):
              d = ops[0]
              cnt = self.src(insn, ops[1]) if len(ops) > 1 else '1'
-@@ -1164,6 +1437,10 @@ class Lifter:
+@@ -1158,12 +1436,29 @@ class Lifter:
+         if m in ('bt', 'bts', 'btr', 'btc'):
+             d, s = two()
+             fn = 'op_' + m
++            # A memory operand with a REGISTER bit offset addresses a bit string: the signed offset
++            # selects the operand-sized unit EA + (offset >> log2 W) * W/8. The CRT's strcspn and
++            # strpbrk build their 256-bit character sets with `bts dword ptr [rcx], eax`.
++            if d.type == X86_OP_MEM and s.type == X86_OP_REG and d.size in (2, 4, 8):
++                cast = {2: 'int16_t', 4: 'int32_t', 8: 'int64_t'}[d.size]
++                lg = {2: 4, 4: 5, 8: 6}[d.size]
++                rdf, wrf = 'rd%d' % (d.size * 8), 'wr%d' % (d.size * 8)
++                head = ('{ int64_t _o = (int64_t)(%s)(%s); uint64_t _a = (%s) + (uint64_t)((_o >> %d) * %d); '
++                        % (cast, self.src(insn, s), self.addr_expr(insn, d), lg, d.size))
++                if m == 'bt':
++                    return [head + 'op_bt(c, %s(_a), (uint64_t)_o, %d); }' % (rdf, d.size)]
++                return [head + '%s(_a, (uint%d_t)%s(c, %s(_a), (uint64_t)_o, %d)); }'
++                        % (wrf, d.size * 8, fn, rdf, d.size)]
+             if m == 'bt':
+                 return ['%s(c, %s, %s, %d);'
+                         % (fn, self._read_dst(insn, d), self.src(insn, s), d.size)]
              return [self.dst_write(insn, d, '%s(c, %s, %s, %d)'
                                     % (fn, self._read_dst(insn, d),
                                        self.src(insn, s), d.size))]
@@ -556,7 +590,7 @@ index 7bbe9ab..553a830 100644
          if m in ('bsf', 'bsr'):
              d, s = two()
              fn = 'op_' + m
-@@ -1197,12 +1474,42 @@ class Lifter:
+@@ -1197,12 +1492,42 @@ class Lifter:
  
          if m == 'xchg':
              d, s = two()
@@ -599,7 +633,7 @@ index 7bbe9ab..553a830 100644
          if m in ('xadd', 'cmpxchg') and sz0() in (4, 8):
              d, s = two()
              sz = sz0()
-@@ -1247,6 +1554,12 @@ class Lifter:
+@@ -1247,6 +1572,12 @@ class Lifter:
              return ['SET8H(c->rax, (uint8_t)((c->sf<<7)|(c->zf<<6)|(c->af<<4)'
                      '|(c->pf<<2)|2|c->cf));']
  
@@ -612,7 +646,7 @@ index 7bbe9ab..553a830 100644
          # ---- multiply / divide ----
          if m == 'mul':
              s = ops[0]
-@@ -1314,14 +1627,18 @@ class Lifter:
+@@ -1314,14 +1645,18 @@ class Lifter:
                  # after setting rdx to the sign extension of rax (cqo) or to
                  # zero, so the 64/64 form below is what actually runs. A genuine
                  # 128-bit numerator would need __int128 and is caught, not guessed.
@@ -638,7 +672,7 @@ index 7bbe9ab..553a830 100644
              if sz == 4:
                  if sg:
                      return ['{ int64_t _n=(int64_t)(((uint64_t)R32(c->rdx)<<32)|R32(c->rax));'
-@@ -1435,7 +1752,7 @@ class Lifter:
+@@ -1435,7 +1770,7 @@ class Lifter:
                      % (extra, t.imm)]
  
          # ---- no-ops and flag fiddling ----
@@ -647,7 +681,7 @@ index 7bbe9ab..553a830 100644
              return ['/* %s */' % m]
          if m == 'cld':
              return ['/* cld */']
-@@ -1537,7 +1854,7 @@ class Lifter:
+@@ -1537,7 +1872,7 @@ class Lifter:
  
      def lift_function(self, code, start, name=None):
          self.jumptables = {}
@@ -656,7 +690,7 @@ index 7bbe9ab..553a830 100644
          end = start + len(code)
  
          # An extent that ends mid-instruction: read the few extra bytes that
-@@ -1550,7 +1867,7 @@ class Lifter:
+@@ -1550,7 +1885,7 @@ class Lifter:
                      extra = self.read_va(tail, (end - tail) + 15)
                  except Exception:
                      extra = b''

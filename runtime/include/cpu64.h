@@ -405,11 +405,11 @@ static inline __attribute__((always_inline)) uint64_t op_sar(CPU *c, uint64_t v,
 static inline __attribute__((always_inline)) uint64_t op_rol(CPU *c, uint64_t v, uint64_t n, int sz) {
     int w = sz * 8;
     n &= (sz == 8) ? 63 : 31;
-    n %= w;
     uint64_t m = mask_sz(sz);
     v &= m;
-    if (!n) return v;
-    uint64_t r = ((v << n) | (v >> (w - n))) & m;
+    if (!n) return v;           /* a masked count of 0 leaves the flags; a multiple of the width does not */
+    n %= w;
+    uint64_t r = n ? ((v << n) | (v >> (w - n))) & m : v;
     c->cf = r & 1;
     /* Computed for every count, as SHL does. Only SHR clears it. */
     c->of = (uint32_t)(((r & signbit_sz(sz)) ? 1u : 0u) ^ (uint32_t)c->cf);
@@ -418,11 +418,11 @@ static inline __attribute__((always_inline)) uint64_t op_rol(CPU *c, uint64_t v,
 static inline __attribute__((always_inline)) uint64_t op_ror(CPU *c, uint64_t v, uint64_t n, int sz) {
     int w = sz * 8;
     n &= (sz == 8) ? 63 : 31;
-    n %= w;
     uint64_t m = mask_sz(sz);
     v &= m;
     if (!n) return v;
-    uint64_t r = ((v >> n) | (v << (w - n))) & m;
+    n %= w;
+    uint64_t r = n ? ((v >> n) | (v << (w - n))) & m : v;
     c->cf = (r & signbit_sz(sz)) ? 1 : 0;
     /* ROR's OF is the XOR of the result's top two bits, for every count. */
     c->of = (((r >> (w - 1)) ^ (r >> (w - 2))) & 1) ? 1 : 0;
@@ -431,7 +431,7 @@ static inline __attribute__((always_inline)) uint64_t op_ror(CPU *c, uint64_t v,
 static inline __attribute__((always_inline)) uint64_t op_shld(CPU *c, uint64_t d, uint64_t s, uint64_t n, int sz) {
     int w = sz * 8;
     n &= (sz == 8) ? 63 : 31;
-    if (!n || n >= (uint64_t)w) return d & mask_sz(sz);
+    if (!n || n > (uint64_t)w) return d & mask_sz(sz);   /* 16-bit count 16 is defined: the source */
     uint64_t m = mask_sz(sz);
     d &= m; s &= m;
     uint64_t r = ((d << n) | (s >> (w - n))) & m;
@@ -442,7 +442,7 @@ static inline __attribute__((always_inline)) uint64_t op_shld(CPU *c, uint64_t d
 static inline __attribute__((always_inline)) uint64_t op_shrd(CPU *c, uint64_t d, uint64_t s, uint64_t n, int sz) {
     int w = sz * 8;
     n &= (sz == 8) ? 63 : 31;
-    if (!n || n >= (uint64_t)w) return d & mask_sz(sz);
+    if (!n || n > (uint64_t)w) return d & mask_sz(sz);   /* 16-bit count 16 is defined: the source */
     uint64_t m = mask_sz(sz);
     d &= m; s &= m;
     uint64_t r = ((d >> n) | (s << (w - n))) & m;
@@ -501,21 +501,22 @@ static inline __attribute__((always_inline)) uint64_t muls64_128(int64_t a, int6
 }
 
 /* ---- bit test family ---- */
+/* The bit offset is taken modulo the operand width (16-bit operands: mod 16). */
 static inline __attribute__((always_inline)) uint64_t op_bt(CPU *c, uint64_t v, uint64_t n, int sz) {
-    n &= (sz == 8) ? 63 : 31;
+    n &= (uint64_t)(sz * 8 - 1);
     c->cf = (v >> n) & 1;
     return v;
 }
 static inline __attribute__((always_inline)) uint64_t op_bts(CPU *c, uint64_t v, uint64_t n, int sz) {
-    n &= (sz == 8) ? 63 : 31; c->cf = (v >> n) & 1;
+    n &= (uint64_t)(sz * 8 - 1); c->cf = (v >> n) & 1;
     return (v | ((uint64_t)1 << n)) & mask_sz(sz);
 }
 static inline __attribute__((always_inline)) uint64_t op_btr(CPU *c, uint64_t v, uint64_t n, int sz) {
-    n &= (sz == 8) ? 63 : 31; c->cf = (v >> n) & 1;
+    n &= (uint64_t)(sz * 8 - 1); c->cf = (v >> n) & 1;
     return (v & ~((uint64_t)1 << n)) & mask_sz(sz);
 }
 static inline __attribute__((always_inline)) uint64_t op_btc(CPU *c, uint64_t v, uint64_t n, int sz) {
-    n &= (sz == 8) ? 63 : 31; c->cf = (v >> n) & 1;
+    n &= (uint64_t)(sz * 8 - 1); c->cf = (v >> n) & 1;
     return (v ^ ((uint64_t)1 << n)) & mask_sz(sz);
 }
 /* bsf/bsr leave the destination UNCHANGED when the source is zero, which is
@@ -556,6 +557,7 @@ static inline __attribute__((always_inline)) double rdsd(uint64_t a) { double d;
 static inline __attribute__((always_inline)) XMM    rdxm(uint64_t a) { XMM x;    memcpy(&x, (const void *)(uintptr_t)a, 16); return x; }
 static inline __attribute__((always_inline)) float  rdf32(uint64_t a) { return rdss(a); }
 static inline __attribute__((always_inline)) XMM    rdmm(uint64_t a) { XMM x; memcpy(&x, (const void *)(uintptr_t)a, 8); x.u64[1] = 0; return x; }
+static inline __attribute__((always_inline)) XMM    rdmm32(uint64_t a) { XMM x; x.u64[0] = 0; x.u64[1] = 0; memcpy(&x, (const void *)(uintptr_t)a, 4); return x; }
 static inline __attribute__((always_inline)) void   wrss(uint64_t a, float  v) { memcpy((void *)(uintptr_t)a, &v, 4); }
 static inline __attribute__((always_inline)) void   wrsd(uint64_t a, double v) { memcpy((void *)(uintptr_t)a, &v, 8); }
 static inline __attribute__((always_inline)) void   wrxm(uint64_t a, XMM    v) { memcpy((void *)(uintptr_t)a, &v, 16); }
