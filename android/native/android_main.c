@@ -28,6 +28,8 @@ void w64_user32_key_state(int vk, int down);
 void w64_user32_mouse_pos(int x, int y);
 void w64_user32_raw_mouse(int dx, int dy, uint16_t buttons, int16_t wheel);
 void w64_user32_key(int vk, int down);
+void w64_user32_hold_frames(int n);
+unsigned long hp_present_count(void);
 void w64_xinput_set(int idx, int connected, uint16_t buttons, uint8_t lt, uint8_t rt,
                     int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 
@@ -95,11 +97,10 @@ static pthread_mutex_t g_pad_mu = PTHREAD_MUTEX_INITIALIZER;
 static void pad_publish(void)
 {
     pthread_mutex_lock(&g_pad_mu);
-    int on = g_pad != NULL || g_vpad.buttons || g_vpad.lx || g_vpad.ly || g_vpad.rx || g_vpad.ry || g_vpad.lt || g_vpad.rt;
-    static int ever;
-    if (on) ever = 1;
+    /* pad 0 is always connected: the on-screen pad is there from the start, and Unity looks for
+     * XInput pads only at start-up and when it re-enumerates HID devices */
     #define PICK(f) (g_vpad.f ? g_vpad.f : g_hw.f)
-    w64_xinput_set(0, ever, g_hw.buttons | g_vpad.buttons, g_hw.lt > g_vpad.lt ? g_hw.lt : g_vpad.lt, g_hw.rt > g_vpad.rt ? g_hw.rt : g_vpad.rt,
+    w64_xinput_set(0, 1, g_hw.buttons | g_vpad.buttons, g_hw.lt > g_vpad.lt ? g_hw.lt : g_vpad.lt, g_hw.rt > g_vpad.rt ? g_hw.rt : g_vpad.rt,
                    PICK(lx), PICK(ly), PICK(rx), PICK(ry));
     #undef PICK
     pthread_mutex_unlock(&g_pad_mu);
@@ -163,10 +164,19 @@ JNIEXPORT void JNICALL Java_ch_plum_houseparty_HouseActivity_nativeSetPad(JNIEnv
     pad_publish();
 }
 static int g_sw, g_sh;
+static void *tap_thread(void *arg)
+{
+    intptr_t v = (intptr_t)arg;
+    w64_user32_click((int)(v >> 16), (int)(v & 0xFFFF));
+    return NULL;
+}
 JNIEXPORT void JNICALL Java_ch_plum_houseparty_HouseActivity_nativeTap(JNIEnv *env, jclass cls, jfloat x, jfloat y)
 {
     (void)env; (void)cls;
-    w64_user32_click((int)(x * g_sw), (int)(y * g_sh));
+    /* the click waits for frames: not on the UI thread */
+    pthread_t th;
+    intptr_t v = ((intptr_t)(x * g_sw) << 16) | ((intptr_t)(y * g_sh) & 0xFFFF);
+    if (pthread_create(&th, NULL, tap_thread, (void *)v) == 0) pthread_detach(th);
 }
 
 /* ---- touch -> mouse ---- */
@@ -179,6 +189,7 @@ JNIEXPORT void JNICALL Java_ch_plum_houseparty_HouseActivity_nativeTap(JNIEnv *e
 #define WM_ACTIVATEAPP 0x001C
 static SDL_FingerID g_finger;
 static int g_finger_down, g_lx, g_ly;
+static unsigned long g_down_frame;
 static uint64_t mlp(int x, int y) { return (uint64_t)(uint16_t)x | ((uint64_t)(uint16_t)y << 16); }
 /* first finger = mouse with the left button: window messages for UI clicks, raw input for the
  * relative motion Unity's input system reads */
@@ -194,6 +205,7 @@ static void touch(const SDL_TouchFingerEvent *f, int kind)
         w64_user32_key_state(1 /* VK_LBUTTON */, 1);
         w64_user32_raw_mouse(0, 0, 0x0001 /* RI_MOUSE_LEFT_BUTTON_DOWN */, 0);
         w64_user32_post_input(WM_LBUTTONDOWN, 1, mlp(x, y));
+        g_down_frame = hp_present_count();
     } else if (f->fingerID == g_finger && g_finger_down) {
         w64_user32_mouse_pos(x, y);
         if (kind == SDL_EVENT_FINGER_MOTION) {
@@ -201,6 +213,8 @@ static void touch(const SDL_TouchFingerEvent *f, int kind)
             w64_user32_post_input(WM_MOUSEMOVE, 1, mlp(x, y));
         } else {
             g_finger_down = 0;
+            /* a tap shorter than two frames would be invisible to Unity's UI */
+            if (hp_present_count() < g_down_frame + 2) w64_user32_hold_frames(2);
             w64_user32_key_state(1, 0);
             w64_user32_raw_mouse(0, 0, 0x0002 /* RI_MOUSE_LEFT_BUTTON_UP */, 0);
             w64_user32_post_input(WM_LBUTTONUP, 0, mlp(x, y));
@@ -274,6 +288,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
     w64_log("[android] game %s user %s screen %dx%d args %s", w64_gamedir, w64_userdir, g_sw, g_sh, getenv("W64_ARGS"));
     attach_surface();
+    pad_publish();
 
     pthread_attr_t at;
     pthread_attr_init(&at);

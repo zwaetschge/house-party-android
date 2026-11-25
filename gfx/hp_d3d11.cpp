@@ -34,7 +34,7 @@ extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID, void**);
 
 namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_DESC_FIRST = 16,
-       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN };
+       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
 // vtable index of a virtual method from its pointer-to-member (Itanium C++ ABI; AArch64 uses the
@@ -215,6 +215,17 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
     auto call = [&]() { return reinterpret_cast<NFn>(fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); };
     auto* c = reinterpret_cast<ID3D11DeviceContext*>(a[0]);
     switch (kind) {
+    case NK_TEX2D: {            // (this, desc*, initial data*, out**): HP_TEXLOG - sizes of what the game creates
+        auto* d = reinterpret_cast<const D3D11_TEXTURE2D_DESC*>(a[1]);
+        static unsigned long n, bytes;
+        if (d && d->Width * d->Height >= 512 * 512) {
+            n++; bytes += (unsigned long)d->Width * d->Height * d->ArraySize / 1024;
+            if (n <= 60 || n % 100 == 0)
+                w64_log("[tex] #%lu %ux%u mips %u arr %u fmt %u bind %#x  (sum ~%lu MB of px)", n, d->Width, d->Height, d->MipLevels,
+                        d->ArraySize, unsigned(d->Format), d->BindFlags, bytes / 1024);
+        }
+        return call();
+    }
     case NK_TR_MAP: {           // (this, res, sub, type, flags, D3D11_MAPPED_SUBRESOURCE*)
         uint64_t r = call();
         if (uint32_t(r) == 0 && a[5]) {
@@ -290,6 +301,10 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     }
     int k;
     if ((k = probe<ID3D11DeviceContext>(self, fn, ctx, 3))) return k;
+    if (getenv("HP_TEXLOG")) {
+        static const Slot dev[] = { { vidx(&ID3D11Device::CreateTexture2D), NK_TEX2D } };
+        if ((k = probe<ID3D11Device>(self, fn, dev, 1))) return k;
+    }
     if (trace_on()) {
         static const Slot tr[] = {
             { vidx(&ID3D11DeviceContext::Map), NK_TR_MAP },
@@ -369,6 +384,7 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
 // (paused), and keeps the frame latency waitable object counting when DXVK skips a present
 // (DXGI_STATUS_OCCLUDED, no swap chain): on Windows it is signalled for every Present, and Unity
 // waits on it before each frame.
+extern "C" unsigned long hp_present_count(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
 extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t sync, uint32_t flags, const void* params) {
     hp_wsi_present_begin();
     HRESULT hr;
@@ -379,7 +395,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
     hp_wsi_present_end();
     static unsigned long n, bad;
     n++;
-    g_frame = n;
+    __atomic_store_n(&g_frame, n, __ATOMIC_RELAXED);
     if (hr != S_OK && !(flags & DXGI_PRESENT_TEST)) {
         if (bad++ < 20) w64_log("[dxgi] Present #%lu (sync %u flags %#x) -> %#x", n, sync, flags, unsigned(hr));
         IDXGISwapChain2* sc2 = nullptr;

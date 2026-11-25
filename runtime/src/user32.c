@@ -884,6 +884,17 @@ static const w64_export_t user32_exports[] = {
 __attribute__((constructor(102))) static void user32_init(void) { w64_register(user32_exports); }
 
 /* ------------------------------------------------------------------ scripted input (host tests) */
+/* Unity's UI sees a click only when down and up arrive in different frames; at a low frame rate a
+ * short tap fits in one. Wait until n more frames were presented (at most 1 s). */
+__attribute__((weak)) unsigned long hp_present_count(void) { return 0; }
+void w64_user32_hold_frames(int n)
+{
+    unsigned long f0 = hp_present_count();
+    for (int i = 0; i < 100; i++) {
+        usleep(10000);
+        if (i >= 8 && hp_present_count() >= f0 + (unsigned long)n) break;
+    }
+}
 /* W64_INPUT="sec:click:x:y;sec:key:vk;sec:move:dx:dy;sec:text:abc" - seconds since the first window */
 void w64_user32_click(int x, int y)
 {
@@ -892,7 +903,7 @@ void w64_user32_click(int x, int y)
     w64_user32_key_state(1, 1);
     w64_user32_raw_mouse(0, 0, 0x0001, 0);
     w64_user32_post_input(0x0201, 1, (uint64_t)(uint16_t)x | ((uint64_t)(uint16_t)y << 16));
-    usleep(80000);
+    w64_user32_hold_frames(2);
     w64_user32_key_state(1, 0);
     w64_user32_raw_mouse(0, 0, 0x0002, 0);
     w64_user32_post_input(0x0202, 0, (uint64_t)(uint16_t)x | ((uint64_t)(uint16_t)y << 16));

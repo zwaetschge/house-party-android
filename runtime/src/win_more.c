@@ -114,7 +114,9 @@ static void mmsys_err(CPU *c) { RET(2); }                 /* MMSYSERR_BADDEVICEI
 static void GetDeviceCaps_(CPU *c) { int i = AI(1); RET(i == 88 || i == 90 ? 96 : i == 12 ? 32 : i == 116 ? 60 : 0); }   /* LOGPIXELS, BITSPIXEL, VREFRESH */
 static void iphlp_none(CPU *c) { RET(232); }              /* ERROR_NO_DATA */
 static void HidD_GetHidGuid_(CPU *c) { memset(AP(0), 0, 16); RETV(); }
-static void SetupDiGetClassDevsA_(CPU *c) { RET((uint64_t)-1); }
+/* an empty device list: Unity re-polls its XInput pads after walking it (a failure skips that) */
+static void SetupDiGetClassDevsA_(CPU *c) { RET(0x5E7D0001u); }
+static void SetupDiEnum_(CPU *c) { w64_set_last_error(259 /* ERROR_NO_MORE_ITEMS */); RET(0); }
 static void PathCanonicalizeW_(CPU *c) { size_t n = w16len(AW(1)) + 1; memmove(AP(0), AP(1), n * 2); RET(1); }
 static void SHFileOperationW_(CPU *c) { RET(1); }         /* non-zero: failed */
 static void PropVariantCopy_(CPU *c) { memcpy(AP(0), AP(1), 24); RET(0); }
@@ -151,8 +153,8 @@ static const w64_export_t more_exports[] = {
     { "IPHLPAPI.DLL", "GetAdaptersAddresses", iphlp_none }, { "IPHLPAPI.DLL", "GetNetworkParams", iphlp_none },
     { "IPHLPAPI.DLL", "GetIfEntry", iphlp_none },
     { "HID.DLL", "HidD_GetHidGuid", HidD_GetHidGuid_ },
-    { "SETUPAPI.dll", "SetupDiGetClassDevsA", SetupDiGetClassDevsA_ }, { "SETUPAPI.dll", "SetupDiEnumDeviceInterfaces", ret0 },
-    { "SETUPAPI.dll", "SetupDiEnumDeviceInfo", ret0 }, { "SETUPAPI.dll", "SetupDiDestroyDeviceInfoList", Ok1_ },
+    { "SETUPAPI.dll", "SetupDiGetClassDevsA", SetupDiGetClassDevsA_ }, { "SETUPAPI.dll", "SetupDiEnumDeviceInterfaces", SetupDiEnum_ },
+    { "SETUPAPI.dll", "SetupDiEnumDeviceInfo", SetupDiEnum_ }, { "SETUPAPI.dll", "SetupDiDestroyDeviceInfoList", Ok1_ },
     { "IMM32.dll", "ImmGetContext", ret0 }, { "IMM32.dll", "ImmReleaseContext", Ok1_ },
     { "IMM32.dll", "ImmAssociateContext", ret0 }, { "IMM32.dll", "ImmAssociateContextEx", Ok1_ },
     { "IMM32.dll", "ImmGetCompositionStringW", ret0 }, { "IMM32.dll", "ImmGetConversionStatus", ret0 },

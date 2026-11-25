@@ -228,6 +228,51 @@ replace(AD, "    this->queryDeviceFeatures();\n    if (!env::getEnvVar(\"HP_DXVK
         "    }\n"
         "    this->queryDeviceFeatures();\n    if (!env::getEnvVar(\"HP_DXVK_ADRENO_SIM\").empty()) {")
 
+# ---- free empty memory chunks ----------------------------------------------------------------
+# DXVK 1.9 never returns a 128 MB chunk to the driver once allocated, so loading peaks (staging
+# buffers for texture uploads) stay resident: House Party's menu held 2.8 GB of GPU memory for
+# 1.25 GB in use, and Android killed the game while it loaded the house on an 8 GB tablet.
+# Empty chunks are freed now, keeping one spare per memory type.
+MH = "src/dxvk/dxvk_memory.h"
+replace(MH, "    void free(\n            VkDeviceSize  offset,\n            VkDeviceSize  length);\n    \n  private:\n    \n    struct FreeSlice {",
+        "    void free(\n            VkDeviceSize  offset,\n            VkDeviceSize  length);\n\n"
+        "    /** hp: true when nothing in the chunk is allocated */\n"
+        "    bool isEmpty() const {\n"
+        "      return m_freeList.size() == 1 && m_freeList[0].offset == 0 && m_freeList[0].length == m_memory.memSize;\n"
+        "    }\n    \n  private:\n    \n    struct FreeSlice {")
+MC = "src/dxvk/dxvk_memory.cpp"
+replace(MC, "          VkDeviceSize          length) {\n    chunk->free(offset, length);\n  }",
+        "          VkDeviceSize          length) {\n    chunk->free(offset, length);\n\n"
+        "    if (chunk->isEmpty()) {\n"
+        "      uint32_t empty = 0;\n"
+        "      for (const auto& c : type->chunks)\n"
+        "        empty += c->isEmpty() ? 1 : 0;\n"
+        "      if (empty > 1) {\n"
+        "        for (auto i = type->chunks.begin(); i != type->chunks.end(); i++) {\n"
+        "          if (i->ptr() == chunk) { type->chunks.erase(i); break; }   // the destructor frees the device memory\n"
+        "        }\n"
+        "      }\n"
+        "    }\n  }")
+
+# ---- HP_MEMLOG: device memory allocations (sizes, memory type, heap totals) ---------------------
+replace(MC, "namespace dxvk {\n", "namespace dxvk {\n\n"
+        "  // hp: HP_MEMLOG=1 logs device memory allocations of 8 MB and more and every 64 MB step of a heap\n"
+        "  static void hpMemLog(const char* op, uint32_t typeId, VkDeviceSize size, bool dedicated, VkDeviceSize heapTotal) {\n"
+        "    static int on = -1;\n"
+        "    if (on < 0) on = env::getEnvVar(\"HP_MEMLOG\").empty() ? 0 : 1;\n"
+        "    static VkDeviceSize lastStep = 0;\n"
+        "    VkDeviceSize step = heapTotal >> 26;\n"
+        "    if (!on || (size < (8u << 20) && step == lastStep)) return;\n"
+        "    lastStep = step;\n"
+        "    Logger::warn(str::format(\"hp mem \", op, \" type \", typeId, dedicated ? \" dedicated \" : \" \", size >> 10, \" KB, heap now \", heapTotal >> 20, \" MB\"));\n"
+        "  }\n", 1)
+replace(MC, "    type->heap->stats.memoryAllocated += size;\n    m_device->adapter()->notifyHeapMemoryAlloc(type->heapId, size);\n",
+        "    type->heap->stats.memoryAllocated += size;\n    m_device->adapter()->notifyHeapMemoryAlloc(type->heapId, size);\n"
+        "    hpMemLog(\"alloc\", type->memTypeId, size, dedAllocInfo != nullptr, type->heap->stats.memoryAllocated);\n")
+replace(MC, "    type->heap->stats.memoryAllocated -= memory.memSize;\n    m_device->adapter()->notifyHeapMemoryFree(type->heapId, memory.memSize);\n",
+        "    type->heap->stats.memoryAllocated -= memory.memSize;\n    m_device->adapter()->notifyHeapMemoryFree(type->heapId, memory.memSize);\n"
+        "    hpMemLog(\"free\", type->memTypeId, memory.memSize, false, type->heap->stats.memoryAllocated);\n")
+
 CH = "src/d3d11/d3d11_context_imm.h"
 replace(CH, '#ifndef DXVK_NATIVE\n#include "../util/sync/sync_signal.h"\n#endif', '#include "../util/sync/sync_signal.h"')
 replace(CH, '#ifndef DXVK_NATIVE\n    Rc<sync::CallbackFence> m_eventSignal;\n#endif', '    Rc<sync::CallbackFence> m_eventSignal;')
