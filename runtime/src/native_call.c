@@ -20,12 +20,13 @@
 
 int hp_native_classify(void *self, uint64_t fn);                       /* gfx/hp_d3d11.cpp */
 int32_t hp_native_desc_call(int kind, void *self, uint64_t fn, void *out);
+uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t *a);
 int32_t hp_native_present(int kind, void *self, uint64_t fn, uint32_t sync, uint32_t flags, const void *params);
 int32_t hp_d3d11_create_device(void *adapter, uint32_t driver, uint32_t flags, const void *levels, uint32_t nlevels,
                                uint32_t sdk, void **device, void *level, void **context);
 int32_t hp_dxgi_create_factory(uint32_t flags, const void *riid, void **out);
 
-enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_DESC_FIRST = 16 };
+enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_DESC_FIRST = 16 };
 
 /* ---- the native image: code range (call targets) and whole range (vtables) ---- */
 static uint64_t g_code_lo, g_code_hi, g_img_lo, g_img_hi;
@@ -112,7 +113,27 @@ void w64_native_call(CPU *c, uint64_t fn)
     case NK_PRESENT1:
         c->rax = (uint64_t)(uint32_t)hp_native_present(kind, AP(0), fn, AU(1), AU(2), AP(3));
         break;
+    case NK_CREATE_SC:          /* (this, device, DXGI_SWAP_CHAIN_DESC*, out) */
+        w64_log("[dxgi] CreateSwapChain %ux%u fmt %u, %u buffers, effect %u, flags %#x, windowed %u, hwnd %#llx",
+                rd32(A(2)), rd32(A(2) + 4), rd32(A(2) + 16), rd32(A(2) + 40), rd32(A(2) + 64), rd32(A(2) + 68), rd32(A(2) + 56),
+                (unsigned long long)rd64(A(2) + 48));
+        goto generic;
+    case NK_CREATE_SC_HWND:     /* (this, device, hwnd, DXGI_SWAP_CHAIN_DESC1*, fullscreen desc*, output, out) */
+        w64_log("[dxgi] CreateSwapChainForHwnd %#llx: %ux%u fmt %u, %u buffers, scaling %u, effect %u, flags %#x, fullscreen desc %s windowed %u",
+                (unsigned long long)A(2), rd32(A(3)), rd32(A(3) + 4), rd32(A(3) + 8), rd32(A(3) + 24), rd32(A(3) + 28),
+                rd32(A(3) + 32), rd32(A(3) + 40), A(4) ? "yes" : "no", A(4) ? rd32(A(4) + 16) : 1);
+        goto generic;
+    case NK_RESIZE_BUFFERS:     /* (this, count, w, h, fmt, flags) */
+        w64_log("[dxgi] ResizeBuffers(%u, %ux%u, fmt %u, flags %#x)", AU(1), AU(2), AU(3), AU(4), AU(5));
+        goto generic;
+    generic:
     default:
+        if (kind >= 40) {
+            uint64_t a[14];
+            for (int i = 0; i < 14; i++) a[i] = A(i);
+            c->rax = hp_native_trace(kind, fn, a);
+            break;
+        }
         if (kind >= NK_DESC_FIRST) { c->rax = (uint64_t)(uint32_t)hp_native_desc_call(kind, AP(0), fn, AP(1)); break; }
         c->rax = ((ncall_t)(uintptr_t)fn)(A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), A(8), A(9), A(10), A(11), A(12), A(13));
         break;
@@ -151,7 +172,9 @@ void hp_dxvk_handle_close(void *h) { w64_handle_close((uint64_t)(uintptr_t)h); }
 void hp_dxvk_log(int level, const char *line)
 {
 #ifdef __ANDROID__
-    if (level >= 3) w64_log("[dxvk] %s", line);
+    static int min = -1;
+    if (min < 0) { const char *e = getenv("HP_DXVK_LOG"); min = e && *e ? atoi(e) : 3; }   /* 2 = info */
+    if (level >= min) w64_log("[dxvk] %s", line);
 #else
     (void)level; (void)line;
 #endif
@@ -168,3 +191,20 @@ static const w64_export_t d3d_exports[] = {
     { 0 }
 };
 __attribute__((constructor(102))) static void native_call_init(void) { w64_register(d3d_exports); }
+
+/* DXVK (gfx/dxvk/prepare.py): what to do when the game changes render targets.
+ *   0 = DXVK's own timer-driven implicit flush, 1 = end the render pass + full barrier,
+ *   2 = a submission (Flush). Adreno drivers draw some passes wrongly when several render
+ *   passes sharing attachments sit in one command buffer (see trackmania-port-android). */
+int hp_rp_mode(void)
+{
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("HP_RP_MODE");
+        m = e && *e ? atoi(e) : 0;
+        w64_log("[d3d11] render-target change: %s", m == 2 ? "flush" : m == 1 ? "barrier" : "DXVK default");
+    }
+    return m;
+}
+
+const char *hp_userdir(void) { return w64_userdir; }

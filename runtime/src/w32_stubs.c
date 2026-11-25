@@ -92,7 +92,6 @@ static void CommandLineToArgvW_(CPU *c)
     RET((uintptr_t)blk);
 }
 static void CoInitializeEx_(CPU *c) { RET(0); }
-static void CoCreateInstance_(CPU *c) { if (A(4)) wr64(A(4), 0); w64_log("[w32] CoCreateInstance (refused)"); RET(0x80040154u); /* REGDB_E_CLASSNOTREG */ }
 static void GetFileVersionInfoSizeA_(CPU *c) { RET(0); }
 
 static const w64_export_t named[] = {
@@ -103,7 +102,6 @@ static const w64_export_t named[] = {
     { "SHELL32.dll", "CommandLineToArgvW", CommandLineToArgvW_ },
     { "ole32.dll", "CoInitializeEx", CoInitializeEx_ },
     { "ole32.dll", "OleInitialize", CoInitializeEx_ },
-    { "ole32.dll", "CoCreateInstance", CoCreateInstance_ },
     { "VERSION.dll", "GetFileVersionInfoSizeA", GetFileVersionInfoSizeA_ },
     { 0 }
 };

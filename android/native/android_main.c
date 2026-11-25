@@ -1,0 +1,228 @@
+/*
+ * android_main.c - SDL3 entry on Android. SDLActivity calls SDL_main on its SDLThread with the
+ * arguments HouseActivity.getArguments() returns: <game dir> <user dir>.
+ *
+ * The game runs on its own thread (the recompiled code wants a big stack); this thread owns the
+ * SDL window: it hands the ANativeWindow to DXVK (gfx/dxvk/hp_wsi.cpp), turns touch and keys into
+ * Win32 window messages for the game's window (runtime/src/user32.c) and pauses presentation
+ * while the app is in the background.
+ *
+ * Debug switches come from the system property debug.hp.env ("W64_TRACE=1;W64_EH_TRACE=1").
+ */
+#define _GNU_SOURCE
+#include "w64.h"
+#include <SDL3/SDL.h>
+#include <android/log.h>
+#include <android/native_window.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
+
+void *hp_wsi_set_window(ANativeWindow *window);
+void hp_wsi_set_screen(uint32_t w, uint32_t h);
+void hp_wsi_pause(int paused, int wait_ms);
+void w64_user32_set_screen(int w, int h);
+void w64_user32_post_input(uint32_t msg, uint64_t wp, uint64_t lp);
+void w64_user32_key_state(int vk, int down);
+void w64_user32_mouse_pos(int x, int y);
+void w64_user32_raw_mouse(int dx, int dy, uint16_t buttons, int16_t wheel);
+void w64_user32_key(int vk, int down);
+
+void w64_shutdown(int code)
+{
+    w64_log("[android] exit %d", code);
+    _exit(code);
+}
+
+static void env_from_property(void)
+{
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.hp.env", v);
+    if (!v[0]) return;
+    char *save = NULL;
+    for (char *t = strtok_r(v, ";", &save); t; t = strtok_r(NULL, ";", &save)) {
+        char *eq = strchr(t, '=');
+        if (!eq) continue;
+        *eq = 0;
+        setenv(t, eq + 1, 1);
+        __android_log_print(ANDROID_LOG_INFO, "houseparty", "env %s=%s", t, eq + 1);
+    }
+}
+
+static int g_rc = -1;
+static void *game_thread(void *arg)
+{
+    (void)arg;
+    if (w64_load(w64_gamedir)) { w64_log("[android] cannot load the game from %s", w64_gamedir); g_rc = 2; return NULL; }
+    g_rc = w64_run_entry();
+    w64_log("[android] game returned %d", g_rc);
+    w64_shutdown(g_rc);
+    return NULL;
+}
+
+static int g_sw, g_sh;                  /* render surface = the game's screen */
+static SDL_Window *g_win;
+
+static void attach_surface(void)
+{
+    ANativeWindow *nw = SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    hp_wsi_set_window(nw);
+    w64_log("[android] surface %p", (void *)nw);
+}
+
+/* ---- audio: the WASAPI emulation (runtime/src/wasapi.c) plays through an SDL audio stream ---- */
+static SDL_AudioStream *g_astream;
+static int g_ach = 2;
+int w64_audio_sink_open(int rate, int channels)
+{
+    SDL_AudioSpec spec = { SDL_AUDIO_F32, channels, rate };
+    g_astream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!g_astream) { w64_log("[android] audio: %s", SDL_GetError()); return -1; }
+    g_ach = channels;
+    SDL_ResumeAudioStreamDevice(g_astream);
+    return 0;
+}
+void w64_audio_sink_write(const float *frames, int n) { if (g_astream) SDL_PutAudioStreamData(g_astream, frames, n * g_ach * (int)sizeof(float)); }
+int w64_audio_sink_queued(void) { return g_astream ? SDL_GetAudioStreamQueued(g_astream) / (g_ach * (int)sizeof(float)) : 0; }
+
+/* ---- touch -> mouse ---- */
+#define WM_MOUSEMOVE   0x0200
+#define WM_LBUTTONDOWN 0x0201
+#define WM_LBUTTONUP   0x0202
+#define WM_KEYDOWN     0x0100
+#define WM_KEYUP       0x0101
+#define WM_CHAR        0x0102
+#define WM_ACTIVATEAPP 0x001C
+static SDL_FingerID g_finger;
+static int g_finger_down, g_lx, g_ly;
+static uint64_t mlp(int x, int y) { return (uint64_t)(uint16_t)x | ((uint64_t)(uint16_t)y << 16); }
+/* first finger = mouse with the left button: window messages for UI clicks, raw input for the
+ * relative motion Unity's input system reads */
+static void touch(const SDL_TouchFingerEvent *f, int kind)
+{
+    int x = (int)(f->x * g_sw), y = (int)(f->y * g_sh);
+    if (kind == SDL_EVENT_FINGER_DOWN) {
+        if (g_finger_down) return;
+        g_finger = f->fingerID; g_finger_down = 1;
+        w64_user32_mouse_pos(x, y);
+        w64_user32_post_input(WM_MOUSEMOVE, 0, mlp(x, y));
+        w64_user32_raw_mouse(x - g_lx, y - g_ly, 0, 0);
+        w64_user32_key_state(1 /* VK_LBUTTON */, 1);
+        w64_user32_raw_mouse(0, 0, 0x0001 /* RI_MOUSE_LEFT_BUTTON_DOWN */, 0);
+        w64_user32_post_input(WM_LBUTTONDOWN, 1, mlp(x, y));
+    } else if (f->fingerID == g_finger && g_finger_down) {
+        w64_user32_mouse_pos(x, y);
+        if (kind == SDL_EVENT_FINGER_MOTION) {
+            w64_user32_raw_mouse(x - g_lx, y - g_ly, 0, 0);
+            w64_user32_post_input(WM_MOUSEMOVE, 1, mlp(x, y));
+        } else {
+            g_finger_down = 0;
+            w64_user32_key_state(1, 0);
+            w64_user32_raw_mouse(0, 0, 0x0002 /* RI_MOUSE_LEFT_BUTTON_UP */, 0);
+            w64_user32_post_input(WM_LBUTTONUP, 0, mlp(x, y));
+        }
+    } else return;
+    g_lx = x; g_ly = y;
+}
+
+/* SDL scancode (USB HID usage) -> Windows virtual key */
+static int hp_input_vk_from_scancode(int sc)
+{
+    if (sc >= 4 && sc <= 29) return 'A' + (sc - 4);
+    if (sc >= 30 && sc <= 38) return '1' + (sc - 30);
+    if (sc == 39) return '0';
+    if (sc >= 58 && sc <= 69) return 0x70 + (sc - 58);          /* F1-F12 */
+    switch (sc) {
+    case 40: return 0x0D; case 41: return 0x1B; case 42: return 0x08; case 43: return 0x09; case 44: return 0x20;
+    case 45: return 0xBD; case 46: return 0xBB; case 47: return 0xDB; case 48: return 0xDD; case 49: return 0xDC;
+    case 51: return 0xBA; case 52: return 0xDE; case 53: return 0xC0; case 54: return 0xBC; case 55: return 0xBE;
+    case 56: return 0xBF; case 57: return 0x14;
+    case 73: return 0x2D; case 74: return 0x24; case 75: return 0x21; case 76: return 0x2E; case 77: return 0x23;
+    case 78: return 0x22; case 79: return 0x27; case 80: return 0x25; case 81: return 0x28; case 82: return 0x26;
+    case 224: case 228: return 0x11;                            /* VK_CONTROL */
+    case 225: case 229: return 0x10;                            /* VK_SHIFT */
+    case 226: case 230: return 0x12;                            /* VK_MENU */
+    }
+    return 0;
+}
+
+static void key(const SDL_KeyboardEvent *k)
+{
+    int vk = hp_input_vk_from_scancode(k->scancode);
+    if (vk) w64_user32_key(vk, k->type == SDL_EVENT_KEY_DOWN);
+}
+
+__attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
+{
+    env_from_property();
+    snprintf(w64_gamedir, sizeof w64_gamedir, "%s", argc > 1 ? argv[1] : "/sdcard/Android/data/ch.plum.houseparty/files/game");
+    snprintf(w64_userdir, sizeof w64_userdir, "%s", argc > 2 ? argv[2] : "/sdcard/Android/data/ch.plum.houseparty/files/user");
+    mkdir(w64_userdir, 0777);
+    char logp[1200];
+    snprintf(logp, sizeof logp, "%s/runtime.log", w64_userdir);
+    unlink(logp);
+    setenv("W64_LOGFILE", logp, 0);
+    if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
+    { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
+    if (chdir(w64_gamedir)) {}
+
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO)) { w64_log("[android] SDL_Init: %s", SDL_GetError()); return 1; }
+    g_win = SDL_CreateWindow("House Party", 0, 0, SDL_WINDOW_FULLSCREEN);
+    if (!g_win) { w64_log("[android] SDL_CreateWindow: %s", SDL_GetError()); return 1; }
+    SDL_GetWindowSizeInPixels(g_win, &g_sw, &g_sh);
+    const char *rs = getenv("W64_RENDER_SIZE");
+    if (rs) sscanf(rs, "%dx%d", &g_sw, &g_sh);
+    if (g_sw < g_sh) { int t = g_sw; g_sw = g_sh; g_sh = t; }
+    if (rs) { g_sw &= ~15; g_sh &= ~15; }      /* see HouseActivity: scaled buffers need aligned sizes */
+    w64_user32_set_screen(g_sw, g_sh);
+    hp_wsi_set_screen((uint32_t)g_sw, (uint32_t)g_sh);
+    char scr[32];
+    snprintf(scr, sizeof scr, "%dx%d", g_sw, g_sh);
+    setenv("W64_SCREEN", scr, 1);
+    /* Unity: fullscreen at the surface size, rendering on the main thread (no graphics jobs) */
+    if (!getenv("W64_ARGS")) {
+        static char args[512];
+        snprintf(args, sizeof args, "-force-gfx-direct -screen-fullscreen 1 -screen-width %d -screen-height %d "
+                 "-logFile C:\\Users\\Player\\player.log", g_sw, g_sh);
+        setenv("W64_ARGS", args, 1);
+    }
+    w64_log("[android] game %s user %s screen %dx%d args %s", w64_gamedir, w64_userdir, g_sw, g_sh, getenv("W64_ARGS"));
+    attach_surface();
+
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 512u << 20);
+    pthread_t th;
+    if (pthread_create(&th, &at, game_thread, NULL)) { w64_log("[android] pthread_create failed"); return 1; }
+
+    for (;;) {
+        SDL_Event e;
+        if (!SDL_WaitEventTimeout(&e, 200)) continue;
+        switch (e.type) {
+        case SDL_EVENT_FINGER_DOWN: case SDL_EVENT_FINGER_MOTION: case SDL_EVENT_FINGER_UP:
+            touch(&e.tfinger, e.type);
+            break;
+        case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
+            key(&e.key);
+            break;
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+            w64_user32_post_input(WM_ACTIVATEAPP, 0, 0);
+            hp_wsi_pause(1, 2000);
+            break;
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            attach_surface();
+            hp_wsi_pause(0, 0);
+            w64_user32_post_input(WM_ACTIVATEAPP, 1, 0);
+            break;
+        case SDL_EVENT_TERMINATING:
+        case SDL_EVENT_QUIT:
+            w64_shutdown(0);
+            break;
+        default:
+            break;
+        }
+    }
+    return 0;
+}

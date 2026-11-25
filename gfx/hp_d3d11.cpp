@@ -9,9 +9,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <sys/stat.h>
 
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 extern "C" {
 void w64_log(const char* fmt, ...);
@@ -27,7 +32,8 @@ extern "C" HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter*, D3D_DRIVER_TYPE, HMOD
 extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID, void**);
 
 namespace {
-enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_DESC_FIRST = 16 };
+enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_DESC_FIRST = 16,
+       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
 // vtable index of a virtual method from its pointer-to-member (Itanium C++ ABI; AArch64 uses the
@@ -67,6 +73,189 @@ template <class T> int probe(void* self, uint64_t fn, const Slot* slots, int n) 
 bool g_logged_slots = false;
 }  // namespace
 
+// ---- D3D11 trace (HP_D3DTRACE="first-last" frames): draw parameters and hashes of the data the
+// GPU reads, to compare the host (x86-64, lavapipe) with a device draw by draw.
+static unsigned long g_frame;
+static unsigned g_draw_no;
+static int g_tr_first = -1, g_tr_last = -1;
+static bool trace_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("HP_D3DTRACE");
+        on = e && std::sscanf(e, "%d-%d", &g_tr_first, &g_tr_last) == 2;
+        if (on) w64_log("[trace] D3D11 trace for frames %d-%d", g_tr_first, g_tr_last);
+    }
+    return on > 0;
+}
+static bool tr_now() { return trace_on() && (long)g_frame >= g_tr_first && (long)g_frame <= g_tr_last; }
+struct Mem { const uint8_t* p = nullptr; size_t n = 0; std::vector<uint8_t> copy; };
+static std::mutex g_tr_mu;
+static std::unordered_map<void*, Mem> g_mem;      // buffer -> CPU-side contents
+static uint64_t fnv(const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+static size_t buf_size(ID3D11Resource* r) {
+    D3D11_RESOURCE_DIMENSION d; r->GetType(&d);
+    if (d != D3D11_RESOURCE_DIMENSION_BUFFER) return 0;
+    D3D11_BUFFER_DESC bd; static_cast<ID3D11Buffer*>(r)->GetDesc(&bd);
+    return bd.ByteWidth;
+}
+static const uint8_t* mem_of(void* buf, size_t* n) {
+    auto it = g_mem.find(buf);
+    if (it == g_mem.end()) { *n = 0; return nullptr; }
+    *n = it->second.n;
+    return it->second.copy.empty() ? it->second.p : it->second.copy.data();
+}
+static void tr_draw(ID3D11DeviceContext* c, const char* what, UINT count, UINT start, INT base, UINT inst) {
+    std::lock_guard<std::mutex> l(g_tr_mu);
+    ID3D11Buffer* ib = nullptr; DXGI_FORMAT fmt; UINT ioff = 0;
+    c->IAGetIndexBuffer(&ib, &fmt, &ioff);
+    ID3D11Buffer* vb[2] = {}; UINT st[2] = {}, vo[2] = {};
+    c->IAGetVertexBuffers(0, 2, vb, st, vo);
+    char line[1024]; int o = 0;
+    o += std::snprintf(line + o, sizeof line - o, "[tr] f%lu d%u %s n=%u s=%u b=%d i=%u", g_frame, g_draw_no, what, count, start, base, inst);
+    long lo = 0, hi = -1;
+    if (ib && (what[0] == 'I')) {
+        size_t n; const uint8_t* m = mem_of(ib, &n);
+        UINT isz = fmt == DXGI_FORMAT_R16_UINT ? 2 : 4;
+        size_t a = ioff + (size_t)start * isz, len = (size_t)count * isz;
+        if (m && a + len <= n) {
+            lo = 0x7fffffff; hi = -1;
+            for (UINT k = 0; k < count; k++) {
+                uint32_t v = isz == 2 ? *reinterpret_cast<const uint16_t*>(m + a + k * 2) : *reinterpret_cast<const uint32_t*>(m + a + k * 4);
+                if ((long)v < lo) lo = v; if ((long)v > hi) hi = v;
+            }
+            o += std::snprintf(line + o, sizeof line - o, " ih=%016llx[%ld..%ld]", (unsigned long long)fnv(m + a, len), lo, hi);
+        } else o += std::snprintf(line + o, sizeof line - o, " ih=?");
+    } else if (what[0] != 'I') { lo = start; hi = (long)start + count - 1; }
+    for (int s = 0; s < 2; s++) {
+        if (!vb[s]) continue;
+        size_t n; const uint8_t* m = mem_of(vb[s], &n);
+        long f = lo + (what[0] == 'I' ? base : 0), t = hi + (what[0] == 'I' ? base : 0);
+        size_t a = vo[s] + (size_t)(f < 0 ? 0 : f) * st[s], len = (t >= f) ? (size_t)(t - f + 1) * st[s] : 0;
+        if (m && len && a + len <= n) o += std::snprintf(line + o, sizeof line - o, " v%d=%016llx/%u", s, (unsigned long long)fnv(m + a, len), st[s]);
+        else o += std::snprintf(line + o, sizeof line - o, " v%d=?/%u", s, st[s]);
+    }
+    ID3D11DeviceContext1* c1 = nullptr;
+    c->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1));
+    for (int stage = 0; stage < 2; stage++) {
+        ID3D11Buffer* cb[4] = {}; UINT first[4] = {}, num[4] = {};
+        if (c1) { if (stage) c1->PSGetConstantBuffers1(0, 4, cb, first, num); else c1->VSGetConstantBuffers1(0, 4, cb, first, num); }
+        for (int k = 0; k < 4; k++) {
+            if (!cb[k]) continue;
+            size_t n; const uint8_t* m = mem_of(cb[k], &n);
+            size_t a = (size_t)first[k] * 16, len = num[k] ? (size_t)num[k] * 16 : n;
+            if (m && a < n) { if (a + len > n) len = n - a; o += std::snprintf(line + o, sizeof line - o, " %c%d=%016llx", stage ? 'p' : 'v', k, (unsigned long long)fnv(m + a, len)); }
+            else o += std::snprintf(line + o, sizeof line - o, " %c%d=?", stage ? 'p' : 'v', k);
+            cb[k]->Release();
+        }
+    }
+    if (c1) c1->Release();
+    if (ib) ib->Release();
+    for (auto* b : vb) if (b) b->Release();
+    w64_log("%s", line);
+}
+
+// ---- render target dump (HP_D3DDUMP="frame:first-last" draw numbers within that frame) -------
+// After each selected draw the first bound render target is copied to a staging texture and
+// written raw to <user dir>/dump/f<frame>_d<draw>.raw (header: w h dxgi-format row-pitch).
+extern "C" const char* hp_userdir(void);
+static long g_dump_frame = -1, g_dump_a = 0, g_dump_b = -1;
+static void dump_rt(ID3D11DeviceContext* c) {
+    static int init = 0;
+    if (!init) { init = 1; const char* e = getenv("HP_D3DDUMP"); if (e) std::sscanf(e, "%ld:%ld-%ld", &g_dump_frame, &g_dump_a, &g_dump_b); }
+    if ((long)g_frame != g_dump_frame || (long)g_draw_no < g_dump_a || (long)g_draw_no > g_dump_b) return;
+    ID3D11RenderTargetView* rtv = nullptr;
+    c->OMGetRenderTargets(1, &rtv, nullptr);
+    if (!rtv) return;
+    ID3D11Resource* res = nullptr; rtv->GetResource(&res);
+    D3D11_RENDER_TARGET_VIEW_DESC vd; rtv->GetDesc(&vd);
+    rtv->Release();
+    ID3D11Texture2D* tex = nullptr;
+    if (!res || FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex)))) { if (res) res->Release(); return; }
+    res->Release();
+    D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
+    UINT mip = vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D ? vd.Texture2D.MipSlice : 0;
+    UINT slice = vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY ? vd.Texture2DArray.FirstArraySlice : 0;
+    D3D11_TEXTURE2D_DESC sd = d;
+    sd.Width = std::max(1u, d.Width >> mip); sd.Height = std::max(1u, d.Height >> mip);
+    sd.MipLevels = 1; sd.ArraySize = 1; sd.SampleDesc.Count = 1; sd.SampleDesc.Quality = 0;
+    sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ; sd.MiscFlags = 0;
+    ID3D11Device* dev = nullptr; c->GetDevice(&dev);
+    ID3D11Texture2D* st = nullptr;
+    if (dev && d.SampleDesc.Count == 1 && SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &st))) {
+        c->CopySubresourceRegion(st, 0, 0, 0, 0, tex, D3D11CalcSubresource(mip, slice, d.MipLevels), nullptr);
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(c->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+            char path[1200];
+            std::snprintf(path, sizeof path, "%s/dump", hp_userdir());
+            mkdir(path, 0777);
+            std::snprintf(path, sizeof path, "%s/dump/f%lu_d%03u.raw", hp_userdir(), g_frame, g_draw_no);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fprintf(f, "%u %u %u %u\n", sd.Width, sd.Height, unsigned(d.Format), m.RowPitch);
+                std::fwrite(m.pData, 1, (size_t)m.RowPitch * sd.Height, f);
+                std::fclose(f);
+                w64_log("[trace] dumped draw %u: %ux%u fmt %u (view fmt %u) mip %u slice %u -> %s", g_draw_no, sd.Width, sd.Height,
+                        unsigned(d.Format), unsigned(vd.Format), mip, slice, path);
+            }
+            c->Unmap(st, 0);
+        }
+        st->Release();
+    }
+    if (dev) dev->Release();
+    tex->Release();
+}
+
+using NFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
+    auto call = [&]() { return reinterpret_cast<NFn>(fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); };
+    auto* c = reinterpret_cast<ID3D11DeviceContext*>(a[0]);
+    switch (kind) {
+    case NK_TR_MAP: {           // (this, res, sub, type, flags, D3D11_MAPPED_SUBRESOURCE*)
+        uint64_t r = call();
+        if (uint32_t(r) == 0 && a[5]) {
+            auto* res = reinterpret_cast<ID3D11Resource*>(a[1]);
+            size_t n = buf_size(res);
+            if (n) { std::lock_guard<std::mutex> l(g_tr_mu); Mem& m = g_mem[res]; m.p = *reinterpret_cast<uint8_t**>(a[5]); m.n = n; m.copy.clear(); }
+        }
+        return r;
+    }
+    case NK_TR_UPD: case NK_TR_UPD1: {  // (this, dst, sub, box, src, rowpitch, depthpitch[, flags])
+        auto* res = reinterpret_cast<ID3D11Resource*>(a[1]);
+        size_t n = buf_size(res);
+        if (n && a[4]) {
+            std::lock_guard<std::mutex> l(g_tr_mu);
+            Mem& m = g_mem[res];
+            if (m.copy.size() != n) { m.copy.assign(n, 0); }
+            m.n = n; m.p = nullptr;
+            const D3D11_BOX* box = reinterpret_cast<const D3D11_BOX*>(a[3]);
+            size_t lo = box ? box->left : 0, hi = box ? box->right : n;
+            if (hi > n) hi = n;
+            if (hi > lo) std::memcpy(m.copy.data() + lo, reinterpret_cast<const void*>(a[4]), hi - lo);
+        }
+        return call();
+    }
+    case NK_TR_DI: case NK_TR_D: case NK_TR_DII: case NK_TR_DIN: {
+        static unsigned long last_frame;
+        if (g_frame != last_frame) { last_frame = g_frame; g_draw_no = 0; }
+        g_draw_no++;
+        if (tr_now()) {
+            if (kind == NK_TR_DI) tr_draw(c, "IDX", uint32_t(a[1]), uint32_t(a[2]), int32_t(a[3]), 1);
+            else if (kind == NK_TR_D) tr_draw(c, "DRW", uint32_t(a[1]), uint32_t(a[2]), 0, 1);
+            else if (kind == NK_TR_DII) tr_draw(c, "IDXI", uint32_t(a[1]), uint32_t(a[3]), int32_t(a[4]), uint32_t(a[2]));
+            else tr_draw(c, "DRWI", uint32_t(a[1]), uint32_t(a[3]), 0, uint32_t(a[2]));
+        }
+        uint64_t r = call();
+        dump_rt(c);
+        return r;
+    }
+    }
+    return call();
+}
+
 extern "C" int hp_native_classify(void* self, uint64_t fn) {
     static const Slot ctx[] = {
         { vidx(&ID3D11DeviceContext::ClearDepthStencilView), NK_CLEAR_DSV },
@@ -86,6 +275,11 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     static const Slot swap[] = {
         { vidx(&IDXGISwapChain::Present), NK_PRESENT },
         { vidx(&IDXGISwapChain1::Present1), NK_PRESENT1 },
+        { vidx(&IDXGISwapChain::ResizeBuffers), NK_RESIZE_BUFFERS },
+    };
+    static const Slot factory[] = {
+        { vidx(&IDXGIFactory::CreateSwapChain), NK_CREATE_SC },
+        { vidx(&IDXGIFactory2::CreateSwapChainForHwnd), NK_CREATE_SC_HWND },
     };
     if (!g_logged_slots) {
         g_logged_slots = true;
@@ -95,12 +289,26 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     }
     int k;
     if ((k = probe<ID3D11DeviceContext>(self, fn, ctx, 3))) return k;
+    if (trace_on()) {
+        static const Slot tr[] = {
+            { vidx(&ID3D11DeviceContext::Map), NK_TR_MAP },
+            { vidx(&ID3D11DeviceContext::UpdateSubresource), NK_TR_UPD },
+            { vidx(&ID3D11DeviceContext1::UpdateSubresource1), NK_TR_UPD1 },
+            { vidx(&ID3D11DeviceContext::DrawIndexed), NK_TR_DI },
+            { vidx(&ID3D11DeviceContext::Draw), NK_TR_D },
+            { vidx(&ID3D11DeviceContext::DrawIndexedInstanced), NK_TR_DII },
+            { vidx(&ID3D11DeviceContext::DrawInstanced), NK_TR_DIN },
+        };
+        if ((k = probe<ID3D11DeviceContext1>(self, fn, tr, 7))) return k;
+    }
     if ((k = probe<IDXGIAdapter4>(self, fn, adapter, 4))) return k;
     if ((k = probe<IDXGIAdapter1>(self, fn, adapter, 2))) return k;
     if ((k = probe<IDXGIOutput6>(self, fn, output, 2))) return k;
     if ((k = probe<IDXGIOutput>(self, fn, output, 1))) return k;
-    if ((k = probe<IDXGISwapChain1>(self, fn, swap, 2))) return k;
-    if ((k = probe<IDXGISwapChain>(self, fn, swap, 1))) return k;
+    if ((k = probe<IDXGISwapChain1>(self, fn, swap, 3))) return k;
+    if ((k = probe<IDXGISwapChain>(self, fn, swap, 3))) return k;
+    if ((k = probe<IDXGIFactory2>(self, fn, factory, 2))) return k;
+    if ((k = probe<IDXGIFactory>(self, fn, factory, 1))) return k;
     return NK_GENERIC;
 }
 
@@ -170,6 +378,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
     hp_wsi_present_end();
     static unsigned long n, bad;
     n++;
+    g_frame = n;
     if (hr != S_OK && !(flags & DXGI_PRESENT_TEST)) {
         if (bad++ < 20) w64_log("[dxgi] Present #%lu (sync %u flags %#x) -> %#x", n, sync, flags, unsigned(hr));
         IDXGISwapChain2* sc2 = nullptr;

@@ -58,10 +58,23 @@ void hp_wsi_get_screen(uint32_t* w, uint32_t* h) { std::lock_guard<std::mutex> l
 void* hp_wsi_window_handle(void) { std::lock_guard<std::mutex> l(g_mu); return g_handle; }
 
 #ifdef __ANDROID__
+// The game's screen (render size): DXGI's output modes and the window size come from it, and
+// the surface buffers are given that size. Without it the surface could still report the
+// display size when the game starts, and the game then rendered into part of a bigger back buffer.
+static bool g_screen_fixed = false;
+void hp_wsi_set_screen(uint32_t w, uint32_t h) {
+    std::lock_guard<std::mutex> l(g_mu);
+    g_screen_w = w; g_screen_h = h; g_screen_fixed = true;
+    if (g_window) ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, 0);
+}
 void* hp_wsi_set_window(ANativeWindow* window) {
     std::lock_guard<std::mutex> l(g_mu);
     if (window == g_window) return g_handle;
-    if (window) { ANativeWindow_acquire(window); g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
+    if (window) {
+        ANativeWindow_acquire(window);
+        if (g_screen_fixed) ANativeWindow_setBuffersGeometry(window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0);
+        else { g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
+    }
     if (g_window) ANativeWindow_release(g_window);
     g_window = window;
     g_buf_w = g_buf_h = 0;

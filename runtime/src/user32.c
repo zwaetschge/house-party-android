@@ -93,8 +93,10 @@ static void send_size(CPU *c, wnd_t *w)
 }
 
 /* CreateWindowExW(exstyle, class, name, style, x, y, w, h, parent, menu, inst, param) */
+void w64_user32_script_start(void);
 static void CreateWindowExW_(CPU *c)
 {
+    w64_user32_script_start();
     screen_init();
     uint32_t exs = AU(0), style = AU(3);
     wclass_t *cls = class_find(A(1), 1);
@@ -470,14 +472,258 @@ static void ShowCursor_(CPU *c) { static int n; n += AI(0) ? 1 : -1; RET((uint32
 static void TrackMouseEvent_(CPU *c) { RET(1); }
 static void GetKeyboardLayout_(CPU *c) { RET(0x04090409ull); }
 static void GetKeyboardLayoutNameW_(CPU *c) { utf8_to_w16("00000409", (uint16_t *)AP(0), 9); RET(1); }
-static void MapVirtualKeyW_(CPU *c) { RET(0); }
-static void ToUnicode_(CPU *c) { RET(0); }
-static void GetKeyNameTextW_(CPU *c) { if (A(1) && AI(2) > 0) ((uint16_t *)AP(1))[0] = 0; RET(0); }
-static void RegisterRawInputDevices_(CPU *c) { RET(1); }
-static void GetRawInputData_(CPU *c) { RET(0xFFFFFFFFu); }
-static void GetRawInputBuffer_(CPU *c) { if (A(1)) wr32(A(1), 0); RET(0); }
-static void GetRawInputDeviceList_(CPU *c) { if (A(1)) wr32(A(1), 0); RET(0); }
-static void GetRawInputDeviceInfoW_(CPU *c) { RET(0xFFFFFFFFu); }
+void w64_user32_raw_mouse(int dx, int dy, uint16_t buttons, int16_t wheel);
+void w64_user32_raw_key(int vk, int down);
+/* ------------------------------------------------------------------ keyboard layout (US) */
+/* virtual key -> scan code set 1 (0xE0xx = extended) */
+static uint16_t vk_to_sc(int vk)
+{
+    static const char row1[] = "QWERTYUIOP", row2[] = "ASDFGHJKL", row3[] = "ZXCVBNM";
+    for (int i = 0; row1[i]; i++) if (vk == row1[i]) return (uint16_t)(0x10 + i);
+    for (int i = 0; row2[i]; i++) if (vk == row2[i]) return (uint16_t)(0x1E + i);
+    for (int i = 0; row3[i]; i++) if (vk == row3[i]) return (uint16_t)(0x2C + i);
+    if (vk >= '1' && vk <= '9') return (uint16_t)(0x02 + vk - '1');
+    if (vk == '0') return 0x0B;
+    if (vk >= 0x70 && vk <= 0x79) return (uint16_t)(0x3B + vk - 0x70);       /* F1-F10 */
+    switch (vk) {
+    case 0x7A: return 0x57; case 0x7B: return 0x58;                          /* F11 F12 */
+    case 0x1B: return 0x01; case 0xBD: return 0x0C; case 0xBB: return 0x0D; case 0x08: return 0x0E;
+    case 0x09: return 0x0F; case 0xDB: return 0x1A; case 0xDD: return 0x1B; case 0x0D: return 0x1C;
+    case 0x11: case 0xA2: return 0x1D; case 0xA3: return 0xE01D;
+    case 0xBA: return 0x27; case 0xDE: return 0x28; case 0xC0: return 0x29;
+    case 0x10: case 0xA0: return 0x2A; case 0xA1: return 0x36; case 0xDC: return 0x2B;
+    case 0xBC: return 0x33; case 0xBE: return 0x34; case 0xBF: return 0x35;
+    case 0x12: case 0xA4: return 0x38; case 0xA5: return 0xE038; case 0x20: return 0x39; case 0x14: return 0x3A;
+    case 0x26: return 0xE048; case 0x25: return 0xE04B; case 0x27: return 0xE04D; case 0x28: return 0xE050;
+    case 0x2D: return 0xE052; case 0x2E: return 0xE053; case 0x24: return 0xE047; case 0x23: return 0xE04F;
+    case 0x21: return 0xE049; case 0x22: return 0xE051;
+    }
+    return 0;
+}
+static int sc_to_vk(uint16_t sc, int ext)
+{
+    for (int vk = 1; vk < 256; vk++) {
+        if (vk == 0x10 || vk == 0x11 || vk == 0x12) continue;                /* prefer the sided keys */
+        uint16_t s = vk_to_sc(vk);
+        if (s && (s & 0xFF) == (sc & 0xFF) && !!(s & 0xE000) == !!ext) return vk;
+    }
+    return 0;
+}
+static const char *key_name(uint16_t sc, int ext)
+{
+    int vk = sc_to_vk(sc, ext);
+    static __thread char one[2];
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) { one[0] = (char)vk; one[1] = 0; return one; }
+    if (vk >= 0x70 && vk <= 0x7B) { static __thread char f[4]; snprintf(f, sizeof f, "F%d", vk - 0x6F); return f; }
+    switch (vk) {
+    case 0x1B: return "Esc"; case 0x08: return "Backspace"; case 0x09: return "Tab"; case 0x0D: return "Enter";
+    case 0x20: return "Space"; case 0x14: return "Caps Lock"; case 0xA0: return "Shift"; case 0xA1: return "Right Shift";
+    case 0xA2: return "Ctrl"; case 0xA3: return "Right Ctrl"; case 0xA4: return "Alt"; case 0xA5: return "Right Alt";
+    case 0x26: return "Up"; case 0x28: return "Down"; case 0x25: return "Left"; case 0x27: return "Right";
+    case 0x2D: return "Insert"; case 0x2E: return "Delete"; case 0x24: return "Home"; case 0x23: return "End";
+    case 0x21: return "Page Up"; case 0x22: return "Page Down";
+    case 0xBD: return "-"; case 0xBB: return "="; case 0xDB: return "["; case 0xDD: return "]"; case 0xDC: return "\\";
+    case 0xBA: return ";"; case 0xDE: return "'"; case 0xC0: return "`"; case 0xBC: return ","; case 0xBE: return ".";
+    case 0xBF: return "/";
+    }
+    return "";
+}
+static int vk_char(int vk, int shift)
+{
+    if (vk >= 'A' && vk <= 'Z') return shift ? vk : vk + 32;
+    if (vk >= '0' && vk <= '9') return shift ? ")!@#$%^&*("[vk - '0'] : vk;
+    switch (vk) {
+    case 0x20: return ' '; case 0x0D: return '\r'; case 0x08: return 8; case 0x09: return 9; case 0x1B: return 27;
+    case 0xBD: return shift ? '_' : '-'; case 0xBB: return shift ? '+' : '='; case 0xDB: return shift ? '{' : '[';
+    case 0xDD: return shift ? '}' : ']'; case 0xDC: return shift ? '|' : '\\'; case 0xBA: return shift ? ':' : ';';
+    case 0xDE: return shift ? '"' : '\''; case 0xC0: return shift ? '~' : '`'; case 0xBC: return shift ? '<' : ',';
+    case 0xBE: return shift ? '>' : '.'; case 0xBF: return shift ? '?' : '/';
+    }
+    return 0;
+}
+static void MapVirtualKeyW_(CPU *c)
+{
+    uint32_t code = AU(0), type = AU(1);
+    switch (type) {
+    case 0: RET(vk_to_sc((int)code) & 0xFF);                                 /* MAPVK_VK_TO_VSC */
+    case 4: { uint16_t s = vk_to_sc((int)code); RET((s & 0xE000) ? (0xE000u | (s & 0xFF)) : s); }
+    case 1: case 3: RET((uint32_t)sc_to_vk((uint16_t)(code & 0xFF), (code & 0xFF00) == 0xE000));
+    case 2: { int ch = vk_char((int)code, 1); RET((uint32_t)((ch >= 'a' && ch <= 'z') ? ch - 32 : ch)); }
+    }
+    RET(0);
+}
+/* ToUnicode(vk, sc, keystate[256], buf, n, flags) */
+static void ToUnicode_(CPU *c)
+{
+    const uint8_t *ks = AP(2);
+    int shift = ks && ((ks[0x10] | ks[0xA0] | ks[0xA1]) & 0x80);
+    int ch = vk_char(AI(0), shift);
+    if (!ch || !A(3) || AI(4) < 1) RET(0);
+    ((uint16_t *)AP(3))[0] = (uint16_t)ch;
+    if (AI(4) > 1) ((uint16_t *)AP(3))[1] = 0;
+    RET(1);
+}
+static void GetKeyNameTextW_(CPU *c)
+{
+    uint32_t lp = AU(0);
+    const char *n = key_name((uint16_t)((lp >> 16) & 0xFF), (lp >> 24) & 1);
+    if (!A(1) || AI(2) < 1) RET(0);
+    utf8_to_w16(n, (uint16_t *)AP(1), AI(2));
+    RET(w16len((const uint16_t *)AP(1)));
+}
+static void GetKeyboardState_(CPU *c) { memcpy(AP(0), g_keys, 256); RET(1); }
+
+/* ------------------------------------------------------------------ raw input */
+/* The platform layer reports mouse motion/buttons and keys; each becomes a RAWINPUT record and a
+ * WM_INPUT message (lParam = HRAWINPUT). GetRawInputBuffer drains the pending records - and their
+ * WM_INPUT messages, as on Windows, where the buffer read takes them out of the queue. */
+#define RI_N 1024
+#define HDEV_MOUSE 0x52490001ull
+#define HDEV_KBD   0x52490002ull
+typedef struct { uint32_t type; uint8_t data[24]; uint32_t seq; } rawrec_t;
+static rawrec_t g_ri[RI_N];
+static uint32_t g_ri_seq, g_ri_read;          /* next sequence number; first one not yet drained */
+static pthread_mutex_t g_rimu = PTHREAD_MUTEX_INITIALIZER;
+static int g_ri_mouse, g_ri_kbd;
+static uint64_t g_ri_target;
+static uint32_t ri_size(uint32_t type) { return type == 0 ? 48 : 40; }
+
+static void ri_push(uint32_t type, const void *data, size_t n)
+{
+    if (!(type == 0 ? g_ri_mouse : g_ri_kbd)) return;
+    pthread_mutex_lock(&g_rimu);
+    uint32_t s = g_ri_seq++;
+    rawrec_t *r = &g_ri[s % RI_N];
+    r->type = type; r->seq = s;
+    memset(r->data, 0, sizeof r->data); memcpy(r->data, data, n);
+    if (g_ri_seq - g_ri_read > RI_N) g_ri_read = g_ri_seq - RI_N;
+    pthread_mutex_unlock(&g_rimu);
+    uint64_t h = g_ri_target ? g_ri_target : (g_focus ? g_focus : w64_user32_main_window());
+    if (h) q_post(h, 0x00FF /* WM_INPUT */, 0 /* RIM_INPUT */, 0x7A000000ull + (s % RI_N) + ((uint64_t)s << 32));
+}
+/* mouse: relative motion, RI_MOUSE_* button flags, wheel in 120ths */
+void w64_user32_raw_mouse(int dx, int dy, uint16_t buttons, int16_t wheel)
+{
+    uint8_t m[24] = { 0 };
+    uint16_t bf = buttons | (wheel ? 0x0400 : 0);
+    memcpy(m + 4, &bf, 2); memcpy(m + 6, &wheel, 2);
+    int32_t x = dx, y = dy; memcpy(m + 12, &x, 4); memcpy(m + 16, &y, 4);
+    ri_push(0, m, sizeof m);
+}
+void w64_user32_raw_key(int vk, int down)
+{
+    uint16_t sc = vk_to_sc(vk), make = sc & 0xFF, flags = (down ? 0 : 1) | ((sc & 0xE000) ? 2 : 0), v = (uint16_t)vk;
+    uint32_t msg = down ? 0x100 : 0x101;
+    uint8_t k[16] = { 0 };
+    memcpy(k, &make, 2); memcpy(k + 2, &flags, 2); memcpy(k + 6, &v, 2); memcpy(k + 8, &msg, 4);
+    ri_push(1, k, sizeof k);
+}
+static void ri_header(uint64_t p, const rawrec_t *r)
+{
+    wr32(p, r->type); wr32(p + 4, ri_size(r->type)); wr64(p + 8, r->type == 0 ? HDEV_MOUSE : HDEV_KBD); wr64(p + 16, 0);
+}
+static int ri_find(uint64_t h, rawrec_t *out)
+{
+    if ((h & 0xFF000000ull) != 0x7A000000ull) return 0;
+    uint32_t s = (uint32_t)(h >> 32);
+    pthread_mutex_lock(&g_rimu);
+    rawrec_t *r = &g_ri[s % RI_N];
+    int ok = r->seq == s && g_ri_seq - s <= RI_N;
+    if (ok) *out = *r;
+    pthread_mutex_unlock(&g_rimu);
+    return ok;
+}
+/* RegisterRawInputDevices(RAWINPUTDEVICE[] {u16 page, u16 usage, u32 flags, HWND target}, n, size) */
+static void RegisterRawInputDevices_(CPU *c)
+{
+    for (uint32_t i = 0; i < AU(1); i++) {
+        uint64_t d = A(0) + 16ull * i;
+        uint16_t page = rd16(d), usage = rd16(d + 2);
+        uint32_t fl = rd32(d + 4);
+        int on = !(fl & 0x1 /* RIDEV_REMOVE */);
+        if (page == 1 && usage == 2) g_ri_mouse = on;
+        if (page == 1 && usage == 6) g_ri_kbd = on;
+        if (on && rd64(d + 8)) g_ri_target = rd64(d + 8);
+        w64_log("[user32] RegisterRawInputDevices page %u usage %u flags %#x hwnd %#llx", page, usage, fl, (unsigned long long)rd64(d + 8));
+    }
+    RET(1);
+}
+/* GetRawInputData(h, command, data, *size, header size) */
+static void GetRawInputData_(CPU *c)
+{
+    rawrec_t r;
+    if (!ri_find(A(0), &r)) RET(0xFFFFFFFFu);
+    uint32_t cmd = AU(1), need = cmd == 0x10000005 /* RID_HEADER */ ? 24 : ri_size(r.type);
+    if (!A(2)) { wr32(A(3), need); RET(0); }
+    if (rd32(A(3)) < need) { w64_set_last_error(122); RET(0xFFFFFFFFu); }
+    ri_header(A(2), &r);
+    if (need > 24) memcpy((uint8_t *)AP(2) + 24, r.data, need - 24);
+    RET(need);
+}
+static void q_drop_wm_input_upto(uint32_t seq_end)
+{
+    pthread_mutex_lock(&g_qmu);
+    int w = 0;
+    for (int k = 0; k < g_qn; k++) {
+        qmsg_t m = g_q[(g_qh + k) % 1024];
+        if (m.msg == 0x00FF && (m.lp & 0xFF000000ull) == 0x7A000000ull && (int32_t)((uint32_t)(m.lp >> 32) - seq_end) < 0) continue;
+        g_q[(g_qh + w) % 1024] = m; w++;
+    }
+    g_qn = w;
+    pthread_mutex_unlock(&g_qmu);
+}
+/* GetRawInputBuffer(data, *size, header size): pending records, 8-byte aligned */
+static void GetRawInputBuffer_(CPU *c)
+{
+    if (!A(0)) { wr32(A(1), 48); RET(0); }
+    uint32_t cap = rd32(A(1)), off = 0, n = 0;
+    pthread_mutex_lock(&g_rimu);
+    while (g_ri_read != g_ri_seq) {
+        rawrec_t *r = &g_ri[g_ri_read % RI_N];
+        uint32_t sz = ri_size(r->type);
+        if (off + sz > cap) break;
+        ri_header(A(0) + off, r);
+        memcpy((uint8_t *)AP(0) + off + 24, r->data, sz - 24);
+        off += (sz + 7) & ~7u; n++; g_ri_read++;
+    }
+    uint32_t upto = g_ri_read;
+    pthread_mutex_unlock(&g_rimu);
+    if (n) q_drop_wm_input_upto(upto);
+    RET(n);
+}
+/* GetRawInputDeviceList(RAWINPUTDEVICELIST[] {HANDLE, u32 type}, *n, size) */
+static void GetRawInputDeviceList_(CPU *c)
+{
+    if (!A(0)) { wr32(A(1), 2); RET(0); }
+    if (rd32(A(1)) < 2) { wr32(A(1), 2); w64_set_last_error(122); RET(0xFFFFFFFFu); }
+    wr64(A(0), HDEV_MOUSE); wr32(A(0) + 8, 0); wr64(A(0) + 16, HDEV_KBD); wr32(A(0) + 24, 1);
+    RET(2);
+}
+/* GetRawInputDeviceInfoW(h, command, data, *size): RIDI_DEVICENAME / RIDI_DEVICEINFO */
+static void GetRawInputDeviceInfoW_(CPU *c)
+{
+    uint64_t h = A(0);
+    uint32_t cmd = AU(1);
+    if (h != HDEV_MOUSE && h != HDEV_KBD) RET(0xFFFFFFFFu);
+    if (cmd == 0x20000007) {                                       /* RIDI_DEVICENAME (chars) */
+        const char *n = h == HDEV_MOUSE ? "\\\\?\\HID#VID_0000&PID_0001#mouse" : "\\\\?\\HID#VID_0000&PID_0002#keyboard";
+        uint32_t need = (uint32_t)strlen(n) + 1;
+        if (!A(2) || rd32(A(3)) < need) { wr32(A(3), need); RET(A(2) ? 0xFFFFFFFFu : 0); }
+        utf8_to_w16(n, (uint16_t *)AP(2), (int)need);
+        RET(need);
+    }
+    if (cmd == 0x2000000b) {                                       /* RIDI_DEVICEINFO (32 bytes) */
+        if (!A(2) || rd32(A(3)) < 32) { wr32(A(3), 32); RET(A(2) ? 0xFFFFFFFFu : 0); }
+        uint8_t *d = AP(2);
+        memset(d + 4, 0, 28);
+        wr32(A(2), 32);
+        if (h == HDEV_MOUSE) { wr32(A(2) + 4, 0); wr32(A(2) + 8, 1); wr32(A(2) + 12, 3); wr32(A(2) + 16, 100); }
+        else { wr32(A(2) + 4, 1); wr32(A(2) + 8, 4); wr32(A(2) + 12, 0); wr32(A(2) + 16, 1); wr32(A(2) + 20, 12); wr32(A(2) + 24, 104); }
+        RET(32);
+    }
+    RET(0xFFFFFFFFu);
+}
+
 
 /* ------------------------------------------------------------------ the rest */
 static void ret1(CPU *c) { RET(1); }
@@ -540,7 +786,8 @@ static const w64_export_t user32_exports[] = {
     { "USER32.dll", "GetKeyboardLayout", GetKeyboardLayout_ }, { "USER32.dll", "GetKeyboardLayoutNameW", GetKeyboardLayoutNameW_ },
     { "USER32.dll", "MapVirtualKeyW", MapVirtualKeyW_ }, { "USER32.dll", "MapVirtualKeyA", MapVirtualKeyW_ },
     { "USER32.dll", "MapVirtualKeyExA", MapVirtualKeyW_ }, { "USER32.dll", "ToUnicode", ToUnicode_ },
-    { "USER32.dll", "GetKeyNameTextW", GetKeyNameTextW_ },
+    { "USER32.dll", "GetKeyNameTextW", GetKeyNameTextW_ }, { "USER32.dll", "GetKeyboardState", GetKeyboardState_ },
+    { "USER32.dll", "ToUnicodeEx", ToUnicode_ }, { "USER32.dll", "MapVirtualKeyExW", MapVirtualKeyW_ },
     { "USER32.dll", "RegisterRawInputDevices", RegisterRawInputDevices_ }, { "USER32.dll", "GetRawInputData", GetRawInputData_ },
     { "USER32.dll", "GetRawInputBuffer", GetRawInputBuffer_ }, { "USER32.dll", "GetRawInputDeviceList", GetRawInputDeviceList_ },
     { "USER32.dll", "GetRawInputDeviceInfoW", GetRawInputDeviceInfoW_ },
@@ -558,3 +805,56 @@ static const w64_export_t user32_exports[] = {
     { 0 }
 };
 __attribute__((constructor(102))) static void user32_init(void) { w64_register(user32_exports); }
+
+/* ------------------------------------------------------------------ scripted input (host tests) */
+/* W64_INPUT="sec:click:x:y;sec:key:vk;sec:move:dx:dy;sec:text:abc" - seconds since the first window */
+void w64_user32_click(int x, int y)
+{
+    w64_user32_mouse_pos(x, y);
+    w64_user32_post_input(0x0200, 0, (uint64_t)(uint16_t)x | ((uint64_t)(uint16_t)y << 16));
+    w64_user32_key_state(1, 1);
+    w64_user32_raw_mouse(0, 0, 0x0001, 0);
+    w64_user32_post_input(0x0201, 1, (uint64_t)(uint16_t)x | ((uint64_t)(uint16_t)y << 16));
+    usleep(80000);
+    w64_user32_key_state(1, 0);
+    w64_user32_raw_mouse(0, 0, 0x0002, 0);
+    w64_user32_post_input(0x0202, 0, (uint64_t)(uint16_t)x | ((uint64_t)(uint16_t)y << 16));
+}
+void w64_user32_key(int vk, int down)
+{
+    w64_user32_key_state(vk, down);
+    w64_user32_raw_key(vk, down);
+    uint64_t lp = 1 | ((uint64_t)(vk_to_sc(vk) & 0xFF) << 16) | ((vk_to_sc(vk) & 0xE000) ? (1ull << 24) : 0) | (down ? 0 : (3ull << 30));
+    w64_user32_post_input(down ? 0x0100 : 0x0101, (uint64_t)vk, lp);
+    if (down) { int ch = vk_char(vk, (g_keys[0x10] | g_keys[0xA0]) & 0x80); if (ch) w64_user32_post_input(0x0102, (uint64_t)ch, lp); }
+}
+static void *input_script(void *arg)
+{
+    char *s = strdup((const char *)arg), *save = NULL;
+    uint64_t t0 = w64_now_ns();
+    for (char *t = strtok_r(s, ";", &save); t; t = strtok_r(NULL, ";", &save)) {
+        double at = 0; char cmd[16] = ""; int a = 0, b = 0;
+        char txt[128] = "";
+        if (sscanf(t, "%lf:%15[a-z]:%127[^;]", &at, cmd, txt) < 2) continue;
+        sscanf(txt, "%i:%i", &a, &b);
+        while ((w64_now_ns() - t0) / 1e9 < at) usleep(50000);
+        w64_log("[input] %s", t);
+        if (!strcmp(cmd, "click")) w64_user32_click(a, b);
+        else if (!strcmp(cmd, "key")) { w64_user32_key(a, 1); usleep(100000); w64_user32_key(a, 0); }
+        else if (!strcmp(cmd, "down")) w64_user32_key(a, 1);
+        else if (!strcmp(cmd, "up")) w64_user32_key(a, 0);
+        else if (!strcmp(cmd, "move")) w64_user32_raw_mouse(a, b, 0, 0);
+        else if (!strcmp(cmd, "text")) for (char *p = txt; *p; p++) w64_user32_post_input(0x0102, (uint64_t)(uint8_t)*p, 1);
+    }
+    free(s);
+    return NULL;
+}
+void w64_user32_script_start(void)
+{
+    static int started;
+    const char *e = getenv("W64_INPUT");
+    if (started || !e) return;
+    started = 1;
+    pthread_t th;
+    pthread_create(&th, NULL, input_script, (void *)e);
+}
