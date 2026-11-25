@@ -9,7 +9,7 @@ PE=ref/lift/$M.dll; [ -f $PE ] || PE=ref/lift/$M.exe
 OUT=gen/$M; NEW=gen.new/$M
 mkdir -p $OUT work/lift
 rm -rf $NEW; mkdir -p gen.new
-PYTHONPATH=$ROOT/third_party/pcrecomp python3 third_party/pcrecomp/tools/lift/generate64.py $PE work/cat/$M.txt $NEW > work/lift/$M.log 2>&1 \
+PYTHONHASHSEED=0 PYTHONPATH=$ROOT/third_party/pcrecomp python3 third_party/pcrecomp/tools/lift/generate64.py $PE work/cat/$M.txt $NEW > work/lift/$M.log 2>&1 \
   || { tail -20 work/lift/$M.log; exit 1; }
 python3 tools/directcalls.py $NEW config/keep_dispatch_$M.txt >> work/lift/$M.log
 python3 tools/shadowcpu.py $NEW config/o0_units_$M.txt >> work/lift/$M.log

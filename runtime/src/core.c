@@ -239,7 +239,7 @@ const char *w64_hostfn_name(uint64_t va)
 
 static __thread uint64_t t_cur_slot;
 /* thread registry for the watchdog (W64_WATCH=<seconds>) */
-typedef struct { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; } treg_t;
+typedef struct { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; volatile int suspend, parked; } treg_t;
 static treg_t g_threads[256];
 static int g_nthreads, g_live_threads;
 static __thread treg_t *t_reg;
@@ -330,6 +330,60 @@ void w64_slotstat_report(uint64_t frames)
     memset(g_slot_calls, 0, W64_SENT_SLOTS * sizeof *g_slot_calls);
 }
 
+/* ---- cooperative SuspendThread (the IL2CPP Boehm GC stops the world with it) ----
+ * Lifted code keeps registers in host locals between calls, so another thread's guest state is
+ * only exact at a call into the runtime. A suspended thread therefore stops at its next import
+ * call (before or after it); a thread that is inside an import already counts as stopped. */
+static pthread_mutex_t g_susp_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_susp_cv = PTHREAD_COND_INITIALIZER;
+static void w64_park(void)
+{
+    pthread_mutex_lock(&g_susp_mu);
+    t_reg->parked = 1;
+    pthread_cond_broadcast(&g_susp_cv);
+    while (t_reg->suspend) pthread_cond_wait(&g_susp_cv, &g_susp_mu);
+    t_reg->parked = 0;
+    pthread_mutex_unlock(&g_susp_mu);
+}
+static treg_t *treg_of(uint64_t tid)
+{
+    for (int i = 0; i < g_nthreads; i++) if (g_threads[i].c && g_threads[i].tid == tid) return &g_threads[i];
+    return NULL;
+}
+int w64_thread_suspend(uint64_t tid)            /* previous suspend count, -1 if unknown */
+{
+    treg_t *t = treg_of(tid);
+    if (!t) return -1;
+    if (t == t_reg) { w64_log("[thread] SuspendThread on itself ignored"); return 0; }
+    pthread_mutex_lock(&g_susp_mu);
+    int prev = t->suspend++;
+    uint64_t t0 = w64_now_ns(), warned = 0;
+    while (!t->parked && t->slot < 0 && t->c) {
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 2000000;
+        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        pthread_cond_timedwait(&g_susp_cv, &g_susp_mu, &ts);
+        if (!warned && w64_now_ns() - t0 > 2000000000ull) {
+            warned = 1;
+            w64_log("[thread] SuspendThread(%#llx): still running guest code at %#llx after 2 s",
+                    (unsigned long long)tid, (unsigned long long)t->c->rip);
+        }
+    }
+    pthread_mutex_unlock(&g_susp_mu);
+    return prev;
+}
+int w64_thread_resume(uint64_t tid)
+{
+    treg_t *t = treg_of(tid);
+    if (!t) return -1;
+    pthread_mutex_lock(&g_susp_mu);
+    int prev = t->suspend;
+    if (t->suspend > 0) t->suspend--;
+    pthread_cond_broadcast(&g_susp_cv);
+    pthread_mutex_unlock(&g_susp_mu);
+    return prev;
+}
+CPU *w64_thread_cpu(uint64_t tid) { treg_t *t = treg_of(tid); return t ? t->c : NULL; }
+
 void dispatch(CPU *c, uint64_t target)
 {
     uint64_t k = target - HLE_BASE;
@@ -343,8 +397,12 @@ void dispatch(CPU *c, uint64_t target)
         if (w64_trace) w64_log("[imp] %s", s->name);
         t_cur_slot = i;
         if (!s->fn) unimpl_import(c);
-        if (t_reg) { int64_t sv = t_reg->slot; t_reg->slot = (int64_t)i; s->fn(c); t_reg->slot = sv; }
-        else s->fn(c);
+        if (t_reg) {
+            int64_t sv = t_reg->slot;
+            if (t_reg->suspend) w64_park();
+            t_reg->slot = (int64_t)i; s->fn(c); t_reg->slot = sv;
+            if (t_reg->suspend) w64_park();
+        } else s->fn(c);
         return;
     }
     void (*fn)(CPU *) = ht_lookup(target);

@@ -1,0 +1,11 @@
+# units with giant functions (35k-70k lines of C): -O1 takes 20-30 min each, -O0 seconds
+GameAssembly/recomp_funcs_0175
+GameAssembly/recomp_funcs_0371
+GameAssembly/recomp_funcs_0392
+UnityPlayer/recomp_funcs_0039
+UnityPlayer/recomp_funcs_0085
+UnityPlayer/recomp_funcs_0104
+UnityPlayer/recomp_funcs_0106
+UnityPlayer/recomp_funcs_0111
+UnityPlayer/recomp_funcs_0115
+UnityPlayer/recomp_funcs_0153

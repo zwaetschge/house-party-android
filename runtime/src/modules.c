@@ -287,3 +287,14 @@ void w64_modules_thread_attach(CPU *c)
         if (ord[i]->is_dll && ord[i]->entry && !ord[i]->no_thread_calls) w64_call(c, ord[i]->entry, 3, ord[i]->base, 2ull, 0ull);
     }
 }
+
+/* For eh64.c: the module holding va, and its .pdata. */
+int w64_eh_module(uint64_t va, uint64_t *base, uint32_t *pdata_rva, uint32_t *pdata_n)
+{
+    w64_module_t *m = w64_module_by_va(va);
+    if (!m) return 0;
+    *base = m->base;
+    *pdata_rva = m->pdata_rva;
+    *pdata_n = m->pdata_size / 12;
+    return 1;
+}

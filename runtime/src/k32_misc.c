@@ -55,6 +55,9 @@ static uint64_t load_library(const char *name)
         return m->base;
     }
     int i = mod_index(name);
+    /* API sets (api-ms-win-core-synch-l1-2-0, ...) are kernel32 for the functions we have */
+    const char *bn = name; for (const char *p = name; *p; p++) if (*p == '\\' || *p == '/') bn = p + 1;
+    if (i < 0 && (!strncasecmp(bn, "api-ms-win-", 11) || !strncasecmp(bn, "ext-ms-win-", 11))) i = mod_index("kernel32.dll");
     if (w64_trace || i < 0) w64_log("[mod] LoadLibrary %s -> %s", name, i < 0 ? "not available" : "host");
     if (i < 0) { w64_set_last_error(126 /* ERROR_MOD_NOT_FOUND */); return 0; }
     return MOD_BASE + MOD_STRIDE * (uint64_t)i;
@@ -289,7 +292,6 @@ static void DecodePointer_(CPU *c) { RET(A(0)); }
 static void IsWow64Process_(CPU *c) { if (A(1)) wr32(A(1), 0); RET(1); }
 static void SetThreadExecutionState_(CPU *c) { RET(0x80000000u); }
 static void GetSystemPowerStatus_(CPU *c) { uint8_t *b = AP(0); memset(b, 0, 12); b[0] = 1; b[1] = 8; b[2] = 100; wr32(A(0) + 4, 0xFFFFFFFFu); wr32(A(0) + 8, 0xFFFFFFFFu); RET(1); }
-static void DuplicateHandle_(CPU *c) { if (A(3)) wr64(A(3), A(1)); RET(1); }
 static void SetHandleInformation_(CPU *c) { RET(1); }
 static void CreatePipe_(CPU *c) { w64_set_last_error(5); RET(0); }
 static void SetNamedPipeHandleState_(CPU *c) { RET(0); }
@@ -709,7 +711,6 @@ static const w64_export_t k32_misc_exports[] = {
     { "KERNEL32.dll", "IsWow64Process", IsWow64Process_ },
     { "KERNEL32.dll", "SetThreadExecutionState", SetThreadExecutionState_ },
     { "KERNEL32.dll", "GetSystemPowerStatus", GetSystemPowerStatus_ },
-    { "KERNEL32.dll", "DuplicateHandle", DuplicateHandle_ },
     { "KERNEL32.dll", "SetHandleInformation", SetHandleInformation_ },
     { "KERNEL32.dll", "CreatePipe", CreatePipe_ },
     { "KERNEL32.dll", "SetNamedPipeHandleState", SetNamedPipeHandleState_ },

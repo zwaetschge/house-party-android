@@ -25,7 +25,7 @@ void w64_shutdown(int code)
 static void on_fault(int sig, siginfo_t *si, void *uc)
 {
     (void)uc;
-    w64_log("[host] signal %d at address %p", sig, si->si_addr);
+    { const char *w64_current_hostfn(void); w64_log("[host] signal %d at address %p (last host function: %s)", sig, si->si_addr, w64_current_hostfn()); }
     if (w64_teb) w64_backtrace(w64_cpu());
     fflush(stderr);
     _exit(128 + sig);
@@ -59,6 +59,7 @@ int main(int argc, char **argv)
     if (argc > 2) { mkdir(argv[2], 0777); realpath(argv[2], w64_userdir); }
     else { snprintf(w64_userdir, sizeof w64_userdir, "%s/.hpuser", getenv("HOME") ? getenv("HOME") : "/tmp"); mkdir(w64_userdir, 0777); }
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
+    { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
     if (chdir(w64_gamedir)) {}
     w64_log("[host] game %s, user %s", w64_gamedir, w64_userdir);
 

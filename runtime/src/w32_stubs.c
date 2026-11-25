@@ -31,11 +31,6 @@ static void MessageBoxA_(CPU *c)
     w64_log("[msgbox] %s: %s", A(2) ? AS(2) : "", A(1) ? AS(1) : "");
     RET(1);   /* IDOK */
 }
-static void GetSystemMetrics_(CPU *c)
-{
-    int i = AI(0);
-    RET(i == 0 ? 1920 : i == 1 ? 1080 : i == 80 ? 1 : 0);   /* SM_CXSCREEN, SM_CYSCREEN, SM_CMONITORS */
-}
 static void SHGetFolderPathW_(CPU *c)
 {
     int csidl = AI(1) & 0xFF;
@@ -55,14 +50,46 @@ static void ShellExecuteW_(CPU *c)
     free(a); free(b);
     RET(42);
 }
+/* Windows rules: whitespace separates, "..." groups, 2n backslashes + quote -> n backslashes and a
+ * quote toggle, 2n+1 -> n backslashes and a literal quote. One LocalAlloc block like the real one:
+ * the caller LocalFree()s it. */
+void *w64_local_alloc(size_t n);
 static void CommandLineToArgvW_(CPU *c)
 {
-    /* single argument: the executable */
-    uint64_t *v = calloc(4, 8);
-    uint16_t *s = utf8_to_w16_dup("C:\\Game\\HouseParty.exe");
-    v[0] = (uint64_t)(uintptr_t)s;
-    if (A(1)) wr32(A(1), 1);
-    RET((uintptr_t)v);
+    const uint16_t *s = AW(0);
+    size_t len = s ? w16len(s) : 0;
+    uint16_t *buf = malloc((len + 2) * 2);
+    size_t *starts = malloc((len + 2) * sizeof *starts);
+    int argc = 0; size_t o = 0, i = 0;
+    while (s && i < len) {
+        while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+        if (i >= len) break;
+        starts[argc++] = o;
+        int inq = 0;
+        while (i < len && (inq || (s[i] != ' ' && s[i] != '\t'))) {
+            if (s[i] == '\\') {
+                size_t n = 0; while (i < len && s[i] == '\\') { n++; i++; }
+                if (i < len && s[i] == '"') {
+                    for (size_t k = 0; k < n / 2; k++) buf[o++] = '\\';
+                    if (n & 1) { buf[o++] = '"'; i++; }
+                } else for (size_t k = 0; k < n; k++) buf[o++] = '\\';
+                continue;
+            }
+            if (s[i] == '"') { inq = !inq; i++; continue; }
+            buf[o++] = s[i++];
+        }
+        buf[o++] = 0;
+    }
+    size_t tab = (size_t)(argc + 1) * 8;
+    uint8_t *blk = w64_local_alloc(tab + o * 2 + 2);
+    uint64_t *v = (uint64_t *)blk;
+    uint16_t *str = (uint16_t *)(blk + tab);
+    memcpy(str, buf, o * 2);
+    for (int k = 0; k < argc; k++) v[k] = (uint64_t)(uintptr_t)(str + starts[k]);
+    v[argc] = 0;
+    free(buf); free(starts);
+    if (A(1)) wr32(A(1), (uint32_t)argc);
+    RET((uintptr_t)blk);
 }
 static void CoInitializeEx_(CPU *c) { RET(0); }
 static void CoCreateInstance_(CPU *c) { if (A(4)) wr64(A(4), 0); w64_log("[w32] CoCreateInstance (refused)"); RET(0x80040154u); /* REGDB_E_CLASSNOTREG */ }
@@ -70,7 +97,6 @@ static void GetFileVersionInfoSizeA_(CPU *c) { RET(0); }
 
 static const w64_export_t named[] = {
     { "USER32.dll", "MessageBoxA", MessageBoxA_ },
-    { "USER32.dll", "GetSystemMetrics", GetSystemMetrics_ },
     { "SHELL32.dll", "SHGetFolderPathW", SHGetFolderPathW_ },
     { "SHELL32.dll", "ShellExecuteA", ShellExecuteA_ },
     { "SHELL32.dll", "ShellExecuteW", ShellExecuteW_ },

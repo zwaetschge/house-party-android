@@ -265,7 +265,10 @@ static void CreateFileW_(CPU *c)
     if (!strcmp(u, "CONIN$")) { free(u); RET(STD_IN); }
     w64_host_path(u, p, sizeof p);
     uint64_t h = open_file(p, AU(1), AU(4), AU(5));
-    if (h == INVALID_HANDLE && w64_trace) w64_log("[file] CreateFileW %s (%s) failed %u", u, p, w64_get_last_error());
+    static int ftrace = -1;
+    if (ftrace < 0) ftrace = getenv("W64_FILES") != NULL;
+    if (ftrace) w64_log("[file] CreateFileW %s acc %#x disp %u -> %#llx", u, AU(1), AU(4), (unsigned long long)h);
+    else if (h == INVALID_HANDLE && w64_trace) w64_log("[file] CreateFileW %s (%s) failed %u", u, p, w64_get_last_error());
     free(u);
     RET(h);
 }
@@ -743,7 +746,83 @@ static void DeviceIoControl_(CPU *c) { w64_set_last_error(1); RET(0); }
 static void GetOverlappedResult_(CPU *c) { if (A(2)) wr32(A(2), (uint32_t)rd64(A(1) + 8)); RET(1); }
 static void CancelIo_(CPU *c) { RET(1); }
 
+/* CopyFileW(src, dst, failIfExists) -> CopyFileExW semantics */
+static void CopyFileW_(CPU *c)
+{
+    char a[1024], b[1024];
+    host_path_w(AW(0), a, sizeof a);
+    host_path_w(AW(1), b, sizeof b);
+    int in = open(a, O_RDONLY);
+    if (in < 0) { w64_set_last_error(errno_to_win(errno)); RET(0); }
+    if (AU(2) && access(b, F_OK) == 0) { close(in); w64_set_last_error(ERROR_FILE_EXISTS); RET(0); }
+    int out = open(b, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (out < 0) { close(in); w64_set_last_error(errno_to_win(errno)); RET(0); }
+    char buf[65536]; ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)n) != n) break;
+    close(in); close(out);
+    RET(1);
+}
+/* ReplaceFileW(replaced, replacement, backup, flags, ...): rename replacement over replaced */
+static void ReplaceFileW_(CPU *c)
+{
+    char a[1024], b[1024];
+    host_path_w(AW(0), a, sizeof a);
+    host_path_w(AW(1), b, sizeof b);
+    if (A(2)) { char k[1024]; host_path_w(AW(2), k, sizeof k); rename(a, k); }
+    if (rename(b, a)) { w64_set_last_error(errno_to_win(errno)); RET(0); }
+    RET(1);
+}
+static void SetFileAttributesW_(CPU *c) { RET(1); }
+static void SetFileTime_(CPU *c) { RET(1); }
+/* BY_HANDLE_FILE_INFORMATION: attrs 0, ctime 4, atime 12, mtime 20, serial 28, sizeHi 32, sizeLo 36, links 40, idxHi 44, idxLo 48 */
+static void GetFileInformationByHandle_(CPU *c)
+{
+    fobj_t *o = fobj(A(0));
+    struct stat st;
+    if (!o || fstat(o->fd, &st)) { w64_set_last_error(ERROR_INVALID_HANDLE); RET(0); }
+    uint8_t *b = AP(1);
+    memset(b, 0, 52);
+    uint32_t a = attrs_of(&st, o->path); memcpy(b, &a, 4);
+    uint64_t t = ft_from_ts(st.st_ctim); memcpy(b + 4, &t, 8);
+    t = ft_from_ts(st.st_atim); memcpy(b + 12, &t, 8);
+    t = ft_from_ts(st.st_mtim); memcpy(b + 20, &t, 8);
+    uint32_t v = (uint32_t)st.st_dev; memcpy(b + 28, &v, 4);
+    v = (uint32_t)((uint64_t)st.st_size >> 32); memcpy(b + 32, &v, 4);
+    v = (uint32_t)st.st_size; memcpy(b + 36, &v, 4);
+    v = (uint32_t)st.st_nlink; memcpy(b + 40, &v, 4);
+    v = (uint32_t)((uint64_t)st.st_ino >> 32); memcpy(b + 44, &v, 4);
+    v = (uint32_t)st.st_ino; memcpy(b + 48, &v, 4);
+    RET(1);
+}
+/* GetTempFileNameW(dir, prefix, unique, out): <dir>\<pre><hex>.tmp, created empty when unique == 0 */
+static void GetTempFileNameW_(CPU *c)
+{
+    char *d = w16_to_utf8(AW(0), -1), *p = A(1) ? w16_to_utf8(AW(1), -1) : strdup("tmp");
+    static unsigned ctr;
+    unsigned u = AU(2) ? AU(2) : ((unsigned)getpid() * 31u + ++ctr) & 0xFFFF;
+    char win[1200];
+    snprintf(win, sizeof win, "%s%s%.3s%X.tmp", d, (*d && d[strlen(d) - 1] == '\\') ? "" : "\\", p, u);
+    if (!AU(2)) { char hp[1200]; w64_host_path(win, hp, sizeof hp); int fd = open(hp, O_WRONLY | O_CREAT, 0666); if (fd >= 0) close(fd); }
+    utf8_to_w16(win, (uint16_t *)AP(3), 260);
+    free(d); free(p);
+    RET(u);
+}
+static void GetCurrentDirectoryA_(CPU *c)
+{
+    const char *s = "C:\\Game";
+    if (!A(1) || AU(0) <= strlen(s)) RET(strlen(s) + 1);
+    strcpy((char *)AP(1), s);
+    RET(strlen(s));
+}
+
 static const w64_export_t k32_file_exports[] = {
+    { "KERNEL32.dll", "CopyFileW", CopyFileW_ },
+    { "KERNEL32.dll", "ReplaceFileW", ReplaceFileW_ },
+    { "KERNEL32.dll", "SetFileAttributesW", SetFileAttributesW_ },
+    { "KERNEL32.dll", "SetFileTime", SetFileTime_ },
+    { "KERNEL32.dll", "GetFileInformationByHandle", GetFileInformationByHandle_ },
+    { "KERNEL32.dll", "GetTempFileNameW", GetTempFileNameW_ },
+    { "KERNEL32.dll", "GetCurrentDirectoryA", GetCurrentDirectoryA_ },
     { "KERNEL32.dll", "CreateFileW", CreateFileW_ },
     { "KERNEL32.dll", "CreateFileA", CreateFileA_ },
     { "KERNEL32.dll", "ReadFile", ReadFile_ },

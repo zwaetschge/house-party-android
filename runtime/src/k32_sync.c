@@ -275,8 +275,23 @@ static void VirtualAlloc_(CPU *c)
     }
     if (!(type & 0x3000)) RET(0);
     alloclog(c, "VirtualAlloc", (size_t)size);
-    void *p = mmap(addr ? (void *)(uintptr_t)addr : NULL, size, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (addr ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    void *p;
+    if (addr) {
+        p = mmap((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    } else {
+        /* Windows hands out regions on the 64 KB allocation granularity; Unity's allocators find
+         * their block headers by masking pointers, so a 4 KB-aligned mmap makes regions overlap. */
+        const uint64_t G = 0x10000;
+        uint8_t *q = mmap(NULL, size + G, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        p = q;
+        if (q != MAP_FAILED) {
+            uint8_t *a = (uint8_t *)(((uintptr_t)q + G - 1) & ~(uintptr_t)(G - 1));
+            if (a > q) munmap(q, (size_t)(a - q));
+            if (a + size < q + size + G) munmap(a + size, (size_t)(q + size + G - (a + size)));
+            p = a;
+        }
+    }
     if (p == MAP_FAILED) { w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
     vreg_t *r = malloc(sizeof *r);
     r->base = (uint64_t)(uintptr_t)p; r->size = size;
@@ -308,6 +323,57 @@ static void VirtualFree_(CPU *c)
         }
     pthread_mutex_unlock(&g_vmu);
     RET(0);
+}
+
+/* All guest memory stays readable and writable (lifted code never executes guest pages), so a
+ * protection change only has to report the previous protection. */
+static void VirtualProtect_(CPU *c) { if (A(3)) wr32(A(3), 0x04 /* PAGE_READWRITE */); RET(1); }
+/* VirtualQuery from /proc/self/maps: a mapping is one committed region (MEM_IMAGE for a lifted
+ * module), a gap between mappings is MEM_FREE. Stack-bottom searches (Boehm GC walks down with it
+ * until it leaves read/write memory) need gaps to show up as free. */
+static int maps_find(uint64_t a, uint64_t *lo, uint64_t *hi, int *rw)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return -1;
+    char line[512];
+    uint64_t prev_hi = 0, l, h;
+    char perm[8];
+    int r = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%lx-%lx %7s", &l, &h, perm) != 3) continue;
+        if (a < l) { *lo = prev_hi; *hi = l; r = 0; goto done; }     /* in the gap before this mapping */
+        if (a < h) { *lo = l; *hi = h; *rw = (perm[0] == 'r') | ((perm[1] == 'w') << 1); r = 1; goto done; }
+        prev_hi = h;
+    }
+    *lo = prev_hi; *hi = 0x800000000000ull; r = 0;
+done:
+    fclose(f);
+    return r;
+}
+static void VirtualQuery_(CPU *c)                       /* MEMORY_BASIC_INFORMATION (48 bytes) */
+{
+    uint64_t a = A(0) & ~0xFFFull;
+    uint8_t *mbi = AP(1);
+    if (AU(2) < 48) RET(0);
+    memset(mbi, 0, 48);
+    uint64_t lo = 0, hi = 0, size, base;
+    int rw = 3, found = maps_find(a, &lo, &hi, &rw);
+    uint32_t state, prot, type;
+    w64_module_t *m = w64_module_by_va(a);
+    if (found == 1) {
+        state = 0x1000;                                   /* MEM_COMMIT */
+        prot = (rw & 2) ? 0x04 : (rw & 1) ? 0x02 : 0x01;  /* READWRITE / READONLY / NOACCESS */
+        type = m ? 0x1000000 : 0x20000;                   /* MEM_IMAGE / MEM_PRIVATE */
+        base = m ? m->base : lo;
+        size = hi - a;
+    } else {
+        state = 0x10000; prot = 0x01; type = 0;           /* MEM_FREE */
+        base = 0;
+        size = hi > a ? hi - a : 0x1000;
+    }
+    memcpy(mbi, &a, 8); memcpy(mbi + 8, &base, 8); memcpy(mbi + 16, &prot, 4);
+    memcpy(mbi + 24, &size, 8); memcpy(mbi + 32, &state, 4); memcpy(mbi + 36, &prot, 4); memcpy(mbi + 40, &type, 4);
+    RET(48);
 }
 
 /* ------------------------------------------------------------------ critical sections */
@@ -486,7 +552,47 @@ static void WakeAllConditionVariable_(CPU *c)
     RETV();
 }
 
+/* CONDITION_VARIABLE with a CRITICAL_SECTION: the section may be held recursively - release it
+ * completely while waiting and restore the count. */
+static void SleepConditionVariableCS_(CPU *c)
+{
+    cond_t *cv = cond_of(A(0));
+    uint64_t cs = A(1);
+    uint32_t ms = AU(2);
+    pthread_mutex_t *m = cs_mutex(cs);
+    uint32_t rec = rd32(cs + 0xC); uint64_t owner = rd64(cs + 0x10);
+    pthread_mutex_lock(&cv->m);
+    uint64_t seq = cv->seq;
+    wr32(cs + 0xC, 0); wr64(cs + 0x10, 0);
+    for (uint32_t i = 0; i < (rec ? rec : 1); i++) pthread_mutex_unlock(m);
+    int to = 0;
+    while (cv->seq == seq && !to) to = timed_wait(&cv->cv, &cv->m, ms) == ETIMEDOUT;
+    pthread_mutex_unlock(&cv->m);
+    for (uint32_t i = 0; i < (rec ? rec : 1); i++) pthread_mutex_lock(m);
+    wr32(cs + 0xC, rec ? rec : 1); wr64(cs + 0x10, owner);
+    if (to) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
+    RET(1);
+}
+static void InitializeConditionVariable_(CPU *c) { wr64(A(0), 0); RETV(); }
+static void InitializeSRWLock_(CPU *c) { wr64(A(0), 0); RETV(); }
+
 /* INIT_ONCE: 0 = fresh, 1 = running, 2 = done (low bits; context pointers are not stored) */
+static void InitOnceExecuteOnce_(CPU *c)                 /* (initonce, fn, param, *context) */
+{
+    uint64_t *p = (uint64_t *)AP(0);
+    for (;;) {
+        uint64_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if (v == 2) { if (A(3)) wr64(A(3), 0); RET(1); }
+        uint64_t z = 0;
+        if (v == 0 && __atomic_compare_exchange_n(p, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            uint64_t fn = A(1), io = A(0), prm = A(2), ctx = A(3);
+            uint32_t ok = (uint32_t)w64_call(c, fn, 3, io, prm, ctx);
+            __atomic_store_n(p, ok ? 2 : 0, __ATOMIC_RELEASE);
+            RET(ok);
+        }
+        usleep(50);
+    }
+}
 static void InitOnceBeginInitialize_(CPU *c)
 {
     uint64_t *p = (uint64_t *)AP(0);
@@ -519,6 +625,8 @@ typedef struct {
     uint64_t owner; int rec;     /* mutex */
     int exited; uint32_t code;   /* thread */
     pthread_t th;
+    uint64_t tid;                /* thread: guest thread id */
+    int start_hold;              /* thread: CREATE_SUSPENDED count not yet resumed */
 } wobj_t;
 static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wcv = PTHREAD_COND_INITIALIZER;
@@ -607,7 +715,7 @@ static void w_take(wobj_t *o, uint64_t me)
     }
 }
 
-static uint32_t wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
+uint32_t w64_wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
 {
     wobj_t *o[64];
     if (n <= 0 || n > 64) return WAIT_FAILED;
@@ -641,15 +749,15 @@ static uint32_t wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
     pthread_mutex_unlock(&g_wmu);
     return WAIT_TIMEOUT;
 }
-static void WaitForSingleObject_(CPU *c) { uint64_t h = A(0); RET(wait_objs(1, &h, 0, AU(1))); }
-static void WaitForSingleObjectEx_(CPU *c) { uint64_t h = A(0); RET(wait_objs(1, &h, 0, AU(1))); }
+static void WaitForSingleObject_(CPU *c) { uint64_t h = A(0); RET(w64_wait_objs(1, &h, 0, AU(1))); }
+static void WaitForSingleObjectEx_(CPU *c) { uint64_t h = A(0); RET(w64_wait_objs(1, &h, 0, AU(1))); }
 static void WaitForMultipleObjects_(CPU *c)
 {
     uint32_t n = AU(0);
     uint64_t hs[64];
     if (n > 64) RET(WAIT_FAILED);
     for (uint32_t i = 0; i < n; i++) hs[i] = rd64(A(1) + 8 * i);
-    RET(wait_objs((int)n, hs, AI(2) != 0, AU(3)));
+    RET(w64_wait_objs((int)n, hs, AI(2) != 0, AU(3)));
 }
 int w64_close_waitable(uint64_t h)
 {
@@ -690,6 +798,9 @@ static void fls_run_callbacks(CPU *c)
 static void *thread_main(void *arg)
 {
     thr_t *t = arg;
+    pthread_mutex_lock(&g_wmu);
+    while (t->obj->start_hold > 0) pthread_cond_wait(&g_wcv, &g_wmu);   /* CREATE_SUSPENDED */
+    pthread_mutex_unlock(&g_wmu);
     t_thr = t;
     w64_preset_tid = t->tid;
     CPU *c = w64_cpu();          /* guest stack, TEB, TLS, DLL_THREAD_ATTACH callbacks */
@@ -715,6 +826,8 @@ static void CreateThread_(CPU *c)
     t->start = A(2); t->param = A(3); t->tid = w64_alloc_tid();
     t->obj = calloc(1, sizeof(wobj_t));
     t->obj->kind = H_THREAD;
+    t->obj->tid = t->tid;
+    if (AU(4) & 4) t->obj->start_hold = 1;          /* CREATE_SUSPENDED */
     uint64_t h = w64_handle_new(H_THREAD, t->obj);
     pthread_attr_t at;
     pthread_attr_init(&at);
@@ -725,6 +838,170 @@ static void CreateThread_(CPU *c)
     if (w64_trace) w64_log("[thread] start %#llx param %#llx", (unsigned long long)t->start, (unsigned long long)t->param);
     RET(h);
 }
+/* ---- thread pool timers: a host thread per timer calls fn(instance, context, timer) ---- */
+typedef struct { uint64_t fn, ctx; pthread_mutex_t m; pthread_cond_t cv; uint64_t due_ns; uint32_t period; int armed, closing, running; pthread_t th; } tptimer_t;
+static void *tptimer_main(void *arg)
+{
+    tptimer_t *t = arg;
+    pthread_mutex_lock(&t->m);
+    while (!t->closing) {
+        if (!t->armed) { pthread_cond_wait(&t->cv, &t->m); continue; }
+        uint64_t now = w64_now_ns();
+        if (now < t->due_ns) {
+            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t d = t->due_ns - now;
+            ts.tv_sec += (time_t)(d / 1000000000ull); ts.tv_nsec += (long)(d % 1000000000ull);
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&t->cv, &t->m, &ts);
+            continue;
+        }
+        if (t->period) t->due_ns += (uint64_t)t->period * 1000000ull; else t->armed = 0;
+        t->running = 1;
+        pthread_mutex_unlock(&t->m);
+        CPU *c = w64_cpu();
+        w64_call(c, t->fn, 3, 0ull, t->ctx, (uint64_t)(uintptr_t)t);
+        pthread_mutex_lock(&t->m);
+        t->running = 0;
+        pthread_cond_broadcast(&t->cv);
+    }
+    pthread_mutex_unlock(&t->m);
+    return NULL;
+}
+static void CreateThreadpoolTimer_(CPU *c)
+{
+    tptimer_t *t = calloc(1, sizeof *t);
+    t->fn = A(0); t->ctx = A(1);
+    pthread_mutex_init(&t->m, NULL); pthread_cond_init(&t->cv, NULL);
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
+    pthread_create(&t->th, &at, tptimer_main, t);
+    RET((uintptr_t)t);
+}
+static void SetThreadpoolTimer_(CPU *c)                  /* (timer, FILETIME *due, period ms, window) */
+{
+    tptimer_t *t = AP(0);
+    pthread_mutex_lock(&t->m);
+    if (!A(1)) t->armed = 0;
+    else {
+        int64_t due = (int64_t)rd64(A(1));
+        uint64_t now = w64_now_ns();
+        if (due < 0) t->due_ns = now + (uint64_t)(-due) * 100ull;
+        else {                                            /* absolute FILETIME */
+            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+            int64_t ft_now = 116444736000000000ll + (int64_t)ts.tv_sec * 10000000ll + ts.tv_nsec / 100;
+            t->due_ns = now + (due > ft_now ? (uint64_t)(due - ft_now) * 100ull : 0);
+        }
+        t->period = AU(2); t->armed = 1;
+    }
+    pthread_cond_broadcast(&t->cv);
+    pthread_mutex_unlock(&t->m);
+    RETV();
+}
+static void WaitForThreadpoolTimerCallbacks_(CPU *c)
+{
+    tptimer_t *t = AP(0);
+    pthread_mutex_lock(&t->m);
+    if (AU(1)) t->armed = 0;
+    while (t->running) pthread_cond_wait(&t->cv, &t->m);
+    pthread_mutex_unlock(&t->m);
+    RETV();
+}
+static void CloseThreadpoolTimer_(CPU *c)
+{
+    tptimer_t *t = AP(0);
+    pthread_mutex_lock(&t->m); t->closing = 1; t->armed = 0; pthread_cond_broadcast(&t->cv); pthread_mutex_unlock(&t->m);
+    RETV();                                               /* the thread exits on its own; t is leaked */
+}
+static void GetTickCount64_(CPU *c) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); RET((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000); }
+static void GetCurrentProcessorNumber_(CPU *c) { int n = sched_getcpu(); RET(n < 0 ? 0 : (uint32_t)n); }
+static void FlushProcessWriteBuffers_(CPU *c) { __atomic_thread_fence(__ATOMIC_SEQ_CST); RETV(); }
+static void GetCurrentPackageId_(CPU *c) { RET(15700); }            /* APPMODEL_ERROR_NO_PACKAGE */
+static void CreateSymbolicLinkW_(CPU *c) { w64_set_last_error(1314); RET(0); }
+
+/* ---- WaitOnAddress / WakeByAddress* (MSVC STL atomic waits): one process-wide condition */
+static pthread_mutex_t g_woa_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_woa_cv = PTHREAD_COND_INITIALIZER;
+static void WaitOnAddress_(CPU *c)
+{
+    const void *addr = AP(0), *cmp = AP(1);
+    size_t n = (size_t)A(2);
+    uint32_t ms = AU(3);
+    if (n > 8) n = 8;
+    pthread_mutex_lock(&g_woa_mu);
+    if (memcmp(addr, cmp, n)) { pthread_mutex_unlock(&g_woa_mu); RET(1); }
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t add = ms == 0xFFFFFFFFu ? 50ull * 1000000 : (uint64_t)ms * 1000000;   /* re-check at least every 50 ms */
+    ts.tv_sec += (time_t)(add / 1000000000); ts.tv_nsec += (long)(add % 1000000000);
+    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    int r = pthread_cond_timedwait(&g_woa_cv, &g_woa_mu, &ts);
+    pthread_mutex_unlock(&g_woa_mu);
+    if (r && ms != 0xFFFFFFFFu) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
+    RET(1);
+}
+static void WakeByAddress_(CPU *c)
+{
+    pthread_mutex_lock(&g_woa_mu); pthread_cond_broadcast(&g_woa_cv); pthread_mutex_unlock(&g_woa_mu);
+    RETV();
+}
+
+/* ---- SuspendThread / ResumeThread / GetThreadContext (core.c parks threads at import calls) ---- */
+int w64_thread_suspend(uint64_t tid);
+int w64_thread_resume(uint64_t tid);
+CPU *w64_thread_cpu(uint64_t tid);
+static uint64_t thread_tid(uint64_t h)
+{
+    if (h == (uint64_t)-2) return w64_thread_id();
+    wobj_t *o = wobj(h);
+    return o && o->kind == H_THREAD ? o->tid : 0;
+}
+static void SuspendThread_(CPU *c)
+{
+    wobj_t *o = A(0) == (uint64_t)-2 ? NULL : wobj(A(0));
+    if (o && o->kind == H_THREAD && o->start_hold > 0) { pthread_mutex_lock(&g_wmu); int p = o->start_hold++; pthread_mutex_unlock(&g_wmu); RET((uint32_t)p); }
+    int r = w64_thread_suspend(thread_tid(A(0)));
+    RET(r < 0 ? 0xFFFFFFFFu : (uint32_t)r);
+}
+static void ResumeThread_(CPU *c)
+{
+    wobj_t *o = A(0) == (uint64_t)-2 ? NULL : wobj(A(0));
+    if (o && o->kind == H_THREAD && o->start_hold > 0) {
+        pthread_mutex_lock(&g_wmu);
+        int p = o->start_hold--;
+        pthread_cond_broadcast(&g_wcv);
+        pthread_mutex_unlock(&g_wmu);
+        RET((uint32_t)p);
+    }
+    int r = w64_thread_resume(thread_tid(A(0)));
+    RET(r < 0 ? 0xFFFFFFFFu : (uint32_t)r);
+}
+/* CONTEXT (x64): Rax at 0x78 ... R15 at 0xF0, Rip 0xF8, MxCsr 0x34, EFlags 0x44, Xmm0 at 0x1A0 */
+static void GetThreadContext_(CPU *c)
+{
+    CPU *t = w64_thread_cpu(thread_tid(A(0)));
+    if (!t) { w64_set_last_error(6); RET(0); }
+    uint8_t *ctx = AP(1);
+    uint64_t regs[16] = { t->rax, t->rcx, t->rdx, t->rbx, t->rsp, t->rbp, t->rsi, t->rdi,
+                          t->r8, t->r9, t->r10, t->r11, t->r12, t->r13, t->r14, t->r15 };
+    memcpy(ctx + 0x78, regs, sizeof regs);
+    memcpy(ctx + 0xF8, &t->rip, 8);
+    memcpy(ctx + 0x34, &t->mxcsr, 4);
+    for (int i = 0; i < 16; i++) memcpy(ctx + 0x1A0 + 16 * i, &t->xmm[i], 16);
+    RET(1);
+}
+static void GetThreadId_(CPU *c) { RET(thread_tid(A(0))); }
+/* DuplicateHandle(GetCurrentThread()) is how threads hand out a real handle to themselves. */
+static void DuplicateHandle_(CPU *c)
+{
+    uint64_t src = A(1), out = A(3);
+    if (src == (uint64_t)-2) {
+        wobj_t *o = calloc(1, sizeof *o);
+        o->kind = H_THREAD; o->tid = w64_thread_id();
+        if (out) wr64(out, w64_handle_new(H_THREAD, o));
+        RET(1);
+    }
+    if (out) wr64(out, src);
+    RET(1);
+}
+
 static void ExitThread_(CPU *c)
 {
     if (t_thr) { t_thr->exit_code = AU(0); longjmp(t_thr->exit_jb, 1); }
@@ -803,6 +1080,167 @@ static void InterlockedPushEntrySList_(CPU *c)
     pthread_mutex_unlock(&g_sl_mu);
     RET(old);
 }
+
+static void InterlockedPopEntrySList_(CPU *c)
+{
+    pthread_mutex_lock(&g_sl_mu);
+    uint64_t head = A(0), e = rd64(head);
+    if (e) { wr64(head, rd64(e)); wr16(head + 8, (uint16_t)(rd16(head + 8) - 1)); }
+    pthread_mutex_unlock(&g_sl_mu);
+    RET(e);
+}
+static void InterlockedFlushSList_(CPU *c)
+{
+    pthread_mutex_lock(&g_sl_mu);
+    uint64_t head = A(0), e = rd64(head);
+    wr64(head, 0); wr16(head + 8, 0);
+    pthread_mutex_unlock(&g_sl_mu);
+    RET(e);
+}
+static void QueryDepthSList_(CPU *c) { RET(rd16(A(0) + 8)); }
+
+/* ------------------------------------------------------------------ more waiting */
+static void SleepEx_(CPU *c) { uint32_t ms = AU(0); if (ms == INFINITE_) for (;;) sleep(1000); usleep(ms ? ms * 1000u : 0); if (!ms) sched_yield(); RET(0); }
+static void SwitchToThread_(CPU *c) { sched_yield(); RET(1); }
+static void WaitForMultipleObjectsEx_(CPU *c)
+{
+    uint32_t n = AU(0);
+    uint64_t hs[64];
+    if (n > 64) RET(WAIT_FAILED);
+    for (uint32_t i = 0; i < n; i++) hs[i] = rd64(A(1) + 8 * i);
+    RET(w64_wait_objs((int)n, hs, AI(2) != 0, AU(3)));
+}
+static void SetEvent_(CPU *c);
+static void ReleaseSemaphore_(CPU *c);
+static void SignalObjectAndWait_(CPU *c)                  /* (signal, wait, ms, alertable) */
+{
+    wobj_t *o = wobj(A(0));
+    if (o) {
+        pthread_mutex_lock(&g_wmu);
+        if (o->kind == H_EVENT) o->signaled = 1;
+        else if (o->kind == H_SEM && o->count < o->max) o->count++;
+        else if (o->kind == H_MUTEX && o->rec > 0 && --o->rec == 0) o->owner = 0;
+        pthread_cond_broadcast(&g_wcv);
+        pthread_mutex_unlock(&g_wmu);
+    }
+    uint64_t h = A(1);
+    RET(w64_wait_objs(1, &h, 0, AU(2)));
+}
+static void OpenEventA_(CPU *c) { w64_set_last_error(2); RET(0); }
+
+/* waitable timer = auto/manual event that a host thread sets when due */
+typedef struct { uint64_t h; uint64_t due_ns; uint32_t period; int gen; } wtim_t;
+static void *wtimer_main(void *arg)
+{
+    wtim_t *t = arg;
+    int gen = t->gen;
+    for (;;) {
+        uint64_t now = w64_now_ns();
+        if (t->due_ns > now) { uint64_t d = t->due_ns - now; struct timespec ts = { (time_t)(d / 1000000000ull), (long)(d % 1000000000ull) }; nanosleep(&ts, NULL); }
+        if (gen != t->gen) break;
+        wobj_t *o = wobj(t->h);
+        if (!o) break;
+        pthread_mutex_lock(&g_wmu); o->signaled = 1; pthread_cond_broadcast(&g_wcv); pthread_mutex_unlock(&g_wmu);
+        if (!t->period) break;
+        t->due_ns += (uint64_t)t->period * 1000000ull;
+    }
+    return NULL;
+}
+static wtim_t *g_wtims[256];
+static void create_wtimer(CPU *c, int manual)
+{
+    wobj_t *o = calloc(1, sizeof *o);
+    o->kind = H_EVENT; o->manual = manual;
+    uint64_t h = w64_handle_new(H_EVENT, o);
+    wtim_t *t = calloc(1, sizeof *t); t->h = h;
+    g_wtims[(h / 4) & 255] = t;
+    RET(h);
+}
+static void CreateWaitableTimerExW_(CPU *c) { create_wtimer(c, (AU(2) & 1) != 0); }   /* CREATE_WAITABLE_TIMER_MANUAL_RESET */
+static void CreateWaitableTimerA_(CPU *c) { create_wtimer(c, AI(1) != 0); }
+/* SetWaitableTimer(h, LARGE_INTEGER *due (100 ns, < 0 relative), period ms, apc, arg, resume) */
+static void SetWaitableTimer_(CPU *c)
+{
+    wtim_t *t = g_wtims[(A(0) / 4) & 255];
+    wobj_t *o = wobj(A(0));
+    if (!t || t->h != A(0) || !o) RET(0);
+    int64_t due = (int64_t)rd64(A(1));
+    pthread_mutex_lock(&g_wmu); o->signaled = 0; pthread_mutex_unlock(&g_wmu);
+    t->gen++;
+    uint64_t now = w64_now_ns();
+    if (due < 0) t->due_ns = now + (uint64_t)(-due) * 100ull;
+    else {
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        int64_t ft_now = 116444736000000000ll + (int64_t)ts.tv_sec * 10000000ll + ts.tv_nsec / 100;
+        t->due_ns = now + (due > ft_now ? (uint64_t)(due - ft_now) * 100ull : 0);
+    }
+    t->period = AU(2);
+    pthread_t th; pthread_create(&th, NULL, wtimer_main, t); pthread_detach(th);
+    RET(1);
+}
+
+/* RegisterWaitForSingleObject(*out, handle, cb, ctx, ms, flags): cb(ctx, timedOut) on a host thread */
+typedef struct { uint64_t h, cb, ctx; uint32_t ms, flags; volatile int stop; } rwait_t;
+static void *rwait_main(void *arg)
+{
+    rwait_t *w = arg;
+    CPU *c = w64_cpu();
+    while (!w->stop) {
+        uint32_t r = w64_wait_objs(1, &w->h, 0, w->ms == INFINITE_ ? 100 : w->ms);
+        if (w->stop) break;
+        if (r == WAIT_TIMEOUT && w->ms == INFINITE_) continue;
+        w64_call(c, w->cb, 2, w->ctx, (uint64_t)(r == WAIT_TIMEOUT));
+        if (w->flags & 8) break;                          /* WT_EXECUTEONLYONCE */
+    }
+    return NULL;
+}
+static void RegisterWaitForSingleObject_(CPU *c)
+{
+    rwait_t *w = calloc(1, sizeof *w);
+    w->h = A(1); w->cb = A(2); w->ctx = A(3); w->ms = AU(4); w->flags = (uint32_t)w64_arg(c, 5);
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
+    pthread_t th; pthread_create(&th, &at, rwait_main, w); pthread_detach(th);
+    wr64(A(0), (uint64_t)(uintptr_t)w);
+    RET(1);
+}
+static void UnregisterWait_(CPU *c) { rwait_t *w = AP(0); if (w) w->stop = 1; RET(1); }
+
+/* timer queues: CreateTimerQueueTimer(*out, queue, cb, param, due ms, period ms, flags) -> cb(param, TRUE) */
+typedef struct { uint64_t cb, prm; uint32_t due, period; volatile int stop; } tqt_t;
+static void *tqt_main(void *arg)
+{
+    tqt_t *t = arg;
+    CPU *c = w64_cpu();
+    usleep(t->due * 1000u);
+    while (!t->stop) {
+        w64_call(c, t->cb, 2, t->prm, 1ull);
+        if (!t->period) break;
+        usleep(t->period * 1000u);
+    }
+    return NULL;
+}
+static void CreateTimerQueue_(CPU *c) { RET(0x7E0Eull); }
+static void CreateTimerQueueTimer_(CPU *c)
+{
+    tqt_t *t = calloc(1, sizeof *t);
+    t->cb = A(2); t->prm = A(3); t->due = (uint32_t)w64_arg(c, 4); t->period = (uint32_t)w64_arg(c, 5);
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
+    pthread_t th; pthread_create(&th, &at, tqt_main, t); pthread_detach(th);
+    wr64(A(0), (uint64_t)(uintptr_t)t);
+    RET(1);
+}
+static void ChangeTimerQueueTimer_(CPU *c) { tqt_t *t = AP(1); if (t) t->period = AU(3); RET(1); }
+static void DeleteTimerQueueTimer_(CPU *c) { tqt_t *t = AP(1); if (t) t->stop = 1; RET(1); }
+
+static void OpenThread_(CPU *c)                           /* (access, inherit, tid) */
+{
+    wobj_t *o = calloc(1, sizeof *o);
+    o->kind = H_THREAD; o->tid = AU(2);
+    RET(w64_handle_new(H_THREAD, o));
+}
+static void SetThreadAffinityMask_(CPU *c) { RET(0xFF); }
+static void SetThreadErrorMode_(CPU *c) { if (A(1)) wr32(A(1), 0); RET(1); }
+static void LocalAlloc_(CPU *c) { RET((uintptr_t)heap_alloc(A(1) ? A(1) : 1, (AU(0) & 0x40) != 0)); }
 
 /* ------------------------------------------------------------------ thread pool work */
 typedef struct { uint64_t cb, ctx; int pending; pthread_mutex_t m; pthread_cond_t cv; } tpw_t;
@@ -944,6 +1382,51 @@ static const w64_export_t k32_sync_exports[] = {
     { "KERNEL32.dll", "FreeLibraryAndExitThread", FreeLibraryAndExitThread_ },
     { "KERNEL32.dll", "GetExitCodeThread", GetExitCodeThread_ },
     { "KERNEL32.dll", "GetCurrentThread", GetCurrentThread_ },
+    { "KERNEL32.dll", "SuspendThread", SuspendThread_ },
+    { "KERNEL32.dll", "InterlockedPopEntrySList", InterlockedPopEntrySList_ },
+    { "KERNEL32.dll", "InterlockedFlushSList", InterlockedFlushSList_ },
+    { "KERNEL32.dll", "QueryDepthSList", QueryDepthSList_ },
+    { "KERNEL32.dll", "SleepEx", SleepEx_ },
+    { "KERNEL32.dll", "SwitchToThread", SwitchToThread_ },
+    { "KERNEL32.dll", "WaitForMultipleObjectsEx", WaitForMultipleObjectsEx_ },
+    { "KERNEL32.dll", "SignalObjectAndWait", SignalObjectAndWait_ },
+    { "KERNEL32.dll", "OpenEventA", OpenEventA_ },
+    { "KERNEL32.dll", "CreateWaitableTimerExW", CreateWaitableTimerExW_ },
+    { "KERNEL32.dll", "CreateWaitableTimerA", CreateWaitableTimerA_ },
+    { "KERNEL32.dll", "SetWaitableTimer", SetWaitableTimer_ },
+    { "KERNEL32.dll", "RegisterWaitForSingleObject", RegisterWaitForSingleObject_ },
+    { "KERNEL32.dll", "UnregisterWait", UnregisterWait_ },
+    { "KERNEL32.dll", "UnregisterWaitEx", UnregisterWait_ },
+    { "KERNEL32.dll", "CreateTimerQueue", CreateTimerQueue_ },
+    { "KERNEL32.dll", "CreateTimerQueueTimer", CreateTimerQueueTimer_ },
+    { "KERNEL32.dll", "ChangeTimerQueueTimer", ChangeTimerQueueTimer_ },
+    { "KERNEL32.dll", "DeleteTimerQueueTimer", DeleteTimerQueueTimer_ },
+    { "KERNEL32.dll", "OpenThread", OpenThread_ },
+    { "KERNEL32.dll", "SetThreadAffinityMask", SetThreadAffinityMask_ },
+    { "KERNEL32.dll", "SetThreadErrorMode", SetThreadErrorMode_ },
+    { "KERNEL32.dll", "LocalAlloc", LocalAlloc_ },
+    { "KERNEL32.dll", "VirtualProtect", VirtualProtect_ },
+    { "KERNEL32.dll", "VirtualQuery", VirtualQuery_ },
+    { "KERNEL32.dll", "SleepConditionVariableCS", SleepConditionVariableCS_ },
+    { "KERNEL32.dll", "InitializeConditionVariable", InitializeConditionVariable_ },
+    { "KERNEL32.dll", "InitializeSRWLock", InitializeSRWLock_ },
+    { "KERNEL32.dll", "InitOnceExecuteOnce", InitOnceExecuteOnce_ },
+    { "KERNEL32.dll", "CreateThreadpoolTimer", CreateThreadpoolTimer_ },
+    { "KERNEL32.dll", "SetThreadpoolTimer", SetThreadpoolTimer_ },
+    { "KERNEL32.dll", "WaitForThreadpoolTimerCallbacks", WaitForThreadpoolTimerCallbacks_ },
+    { "KERNEL32.dll", "CloseThreadpoolTimer", CloseThreadpoolTimer_ },
+    { "KERNEL32.dll", "GetTickCount64", GetTickCount64_ },
+    { "KERNEL32.dll", "GetCurrentProcessorNumber", GetCurrentProcessorNumber_ },
+    { "KERNEL32.dll", "FlushProcessWriteBuffers", FlushProcessWriteBuffers_ },
+    { "KERNEL32.dll", "GetCurrentPackageId", GetCurrentPackageId_ },
+    { "KERNEL32.dll", "CreateSymbolicLinkW", CreateSymbolicLinkW_ },
+    { "KERNEL32.dll", "WaitOnAddress", WaitOnAddress_ },
+    { "KERNEL32.dll", "WakeByAddressSingle", WakeByAddress_ },
+    { "KERNEL32.dll", "WakeByAddressAll", WakeByAddress_ },
+    { "KERNEL32.dll", "ResumeThread", ResumeThread_ },
+    { "KERNEL32.dll", "GetThreadContext", GetThreadContext_ },
+    { "KERNEL32.dll", "GetThreadId", GetThreadId_ },
+    { "KERNEL32.dll", "DuplicateHandle", DuplicateHandle_ },
     { "KERNEL32.dll", "GetCurrentThreadId", GetCurrentThreadId_ },
     { "KERNEL32.dll", "GetCurrentProcess", GetCurrentProcess_ },
     { "KERNEL32.dll", "GetCurrentProcessId", GetCurrentProcessId_ },
@@ -968,6 +1451,7 @@ static const w64_export_t k32_sync_exports[] = {
     { "KERNEL32.dll", "QueryPerformanceFrequency", QueryPerformanceFrequency_ },
     { "KERNEL32.dll", "GetTickCount", GetTickCount_ },
     { "KERNEL32.dll", "GetSystemTimeAsFileTime", GetSystemTimeAsFileTime_ },
+    { "KERNEL32.dll", "GetSystemTimePreciseAsFileTime", GetSystemTimeAsFileTime_ },
     { "KERNEL32.dll", "GetSystemTime", GetSystemTime_ },
     { "KERNEL32.dll", "FileTimeToSystemTime", FileTimeToSystemTime_ },
     { "KERNEL32.dll", "SystemTimeToFileTime", SystemTimeToFileTime_ },

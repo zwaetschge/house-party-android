@@ -332,6 +332,29 @@ static void SHDeleteKeyW_(CPU *c) { reg_delete_tree(c, 1, A(0), A(1)); }
 static void RegDeleteKeyW_(CPU *c) { reg_delete_tree(c, 1, A(0), A(1)); }
 static void RegDeleteTreeW_(CPU *c) { reg_delete_tree(c, 1, A(0), A(1)); }
 
+/* ------------------------------------------------------------------ process token */
+/* A normal user: not elevated, medium integrity (S-1-16-8192). */
+static uint8_t g_sid_medium[12] = { 1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0 };
+static uint8_t g_sid_user[28] = { 1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0xE9, 3, 0, 0 };
+static void OpenProcessToken_(CPU *c) { if (A(2)) wr64(A(2), 0x70C0ull); RET(1); }
+/* GetTokenInformation(token, class, buf, len, retlen) */
+static void GetTokenInformation_(CPU *c)
+{
+    uint32_t cls = AU(1), len = AU(3);
+    uint64_t buf = A(2), rl = w64_arg(c, 4);
+    uint32_t need;
+    switch (cls) {
+    case 20: need = 4; if (rl) wr32(rl, need); if (len < need || !buf) { w64_set_last_error(122); RET(0); } wr32(buf, 0); RET(1);  /* TokenElevation */
+    case 18: need = 4; if (rl) wr32(rl, need); if (len < need || !buf) { w64_set_last_error(122); RET(0); } wr32(buf, 1); RET(1);  /* TokenElevationType: default */
+    case 25: case 1:                                       /* TokenIntegrityLevel / TokenUser: SID_AND_ATTRIBUTES */
+        need = 16; if (rl) wr32(rl, need); if (len < need || !buf) { w64_set_last_error(122); RET(0); }
+        wr64(buf, (uint64_t)(uintptr_t)(cls == 25 ? g_sid_medium : g_sid_user)); wr32(buf + 8, cls == 25 ? 0x20 : 0); RET(1);
+    }
+    w64_set_last_error(87); RET(0);
+}
+static void GetSidSubAuthority_(CPU *c) { RET(A(0) + 8 + 4 * (uint64_t)AU(1)); }
+static void GetSidSubAuthorityCount_(CPU *c) { RET(A(0) + 1); }
+
 /* ------------------------------------------------------------------ kernel32 queries */
 static int ncpu(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 && n < 64 ? (int)n : 4; }
 /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: one RelationProcessorCore entry (32 bytes) per core */
@@ -380,7 +403,6 @@ static void GetProcessAffinityMask_(CPU *c)
 static void GetSystemTimes_(CPU *c) { for (int i = 0; i < 3; i++) if (A(i)) wr64(A(i), 0); RET(1); }
 static void GetThreadTimes_(CPU *c) { for (int i = 1; i < 5; i++) if (w64_arg(c, i)) wr64(w64_arg(c, i), 0); RET(1); }
 static void GetThreadPriority_(CPU *c) { RET(0); }
-static void GetThreadId_(CPU *c) { RET(w64_thread_id()); }
 static void GetProcessId_(CPU *c) { RET(0x100); }
 static void GetVersionExW_(CPU *c)
 {
@@ -511,14 +533,17 @@ static const w64_export_t extra_exports[] = {
     { "ADVAPI32.dll", "RegEnumValueW", RegEnumValueW_ },
     { "ADVAPI32.dll", "RegDeleteKeyW", RegDeleteKeyW_ }, { "ADVAPI32.dll", "RegDeleteTreeW", RegDeleteTreeW_ },
     { "SHLWAPI.dll", "SHDeleteKeyW", SHDeleteKeyW_ },
-    { "ADVAPI32.dll", "GetUserNameW", GetUserNameW_ }, { "ADVAPI32.dll", "GetUserNameA", GetUserNameA_ },
+    { "ADVAPI32.dll", "GetUserNameW", GetUserNameW_ },
+    { "ADVAPI32.dll", "OpenProcessToken", OpenProcessToken_ },
+    { "ADVAPI32.dll", "GetTokenInformation", GetTokenInformation_ },
+    { "ADVAPI32.dll", "GetSidSubAuthority", GetSidSubAuthority_ },
+    { "ADVAPI32.dll", "GetSidSubAuthorityCount", GetSidSubAuthorityCount_ }, { "ADVAPI32.dll", "GetUserNameA", GetUserNameA_ },
     { "KERNEL32.dll", "GetLogicalProcessorInformation", GetLogicalProcessorInformation_ },
     { "KERNEL32.dll", "GetLogicalProcessorInformationEx", GetLogicalProcessorInformationEx_ },
     { "KERNEL32.dll", "GetProcessAffinityMask", GetProcessAffinityMask_ },
     { "KERNEL32.dll", "GetSystemTimes", GetSystemTimes_ },
     { "KERNEL32.dll", "GetThreadTimes", GetThreadTimes_ },
     { "KERNEL32.dll", "GetThreadPriority", GetThreadPriority_ },
-    { "KERNEL32.dll", "GetThreadId", GetThreadId_ },
     { "KERNEL32.dll", "GetProcessId", GetProcessId_ },
     { "KERNEL32.dll", "GetVersionExW", GetVersionExW_ },
     { "KERNEL32.dll", "GetUserDefaultLocaleName", GetUserDefaultLocaleName_ },
