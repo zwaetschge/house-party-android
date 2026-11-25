@@ -9,6 +9,7 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -139,12 +140,12 @@ static uint32_t errno_to_win(int e)
 }
 
 /* ------------------------------------------------------------------ file objects */
-typedef struct { int fd; int is_dir; int std; char path[1024]; } fobj_t;
+typedef struct { int fd; int is_dir; int std; char path[1024]; DIR *dirp; } fobj_t;
 #define STD_IN  0x00000000F0000010ull
 #define STD_OUT 0x00000000F0000014ull
 #define STD_ERR 0x00000000F0000018ull
 
-static fobj_t g_std[3] = { { 0, 0, 1, "stdin" }, { 1, 0, 1, "stdout" }, { 2, 0, 1, "stderr" } };
+static fobj_t g_std[3] = { { 0, 0, 1, "stdin", NULL }, { 1, 0, 1, "stdout", NULL }, { 2, 0, 1, "stderr", NULL } };
 
 static fobj_t *fobj(uint64_t h)
 {
@@ -509,6 +510,9 @@ static void CreateDirectoryW_(CPU *c)
 {
     char p[1024];
     host_path_w(AW(0), p, sizeof p);
+    struct stat st;
+    /* first: on a read-only mount (the game folder on Android) mkdir says EACCES even when it exists */
+    if (stat(p, &st) == 0) { w64_set_last_error(ERROR_ALREADY_EXISTS); RET(0); }
     mkdirs_for(p);
     if (mkdir(p, 0777)) { w64_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno_to_win(errno)); RET(0); }
     RET(1);
@@ -622,13 +626,145 @@ static void FindClose_(CPU *c)
     RET(1);
 }
 
+/* ------------------------------------------------------------------ ntdll directory listing */
+/* NtQueryDirectoryFile(handle, event, apc, apcctx, IO_STATUS_BLOCK*, buf, len, class, single,
+ * UNICODE_STRING* mask, restart): .NET's FileSystemEnumerator lists directories with it
+ * (FileFullDirectoryInformation). Entries 8-byte aligned, linked by NextEntryOffset. */
+static int wild_match(const char *p, const char *s)
+{
+    for (; *p; p++, s++) {
+        if (*p == '*') { for (p++; ; s++) { if (wild_match(p, s)) return 1; if (!*s) return 0; } }
+        if (!*s) return 0;
+        if (*p != '?' && tolower((unsigned char)*p) != tolower((unsigned char)*s)) return 0;
+    }
+    return !*s;
+}
+static void NtQueryDirectoryFile_(CPU *c)
+{
+    fobj_t *o = fobj(A(0));
+    uint64_t iosb = A(4), buf = A(5);
+    uint32_t len = AU(6), cls = AU(7);
+    int single = (uint8_t)A(8), restart = (uint8_t)A(10);
+    uint64_t umask = A(9);
+    if (!o || !o->is_dir) RET(0xC0000008u);                         /* STATUS_INVALID_HANDLE */
+    uint32_t name_off;
+    switch (cls) {
+    case 1: name_off = 64; break;                                   /* FileDirectoryInformation */
+    case 2: name_off = 68; break;                                   /* FileFullDirectoryInformation */
+    case 3: name_off = 94; break;                                   /* FileBothDirectoryInformation */
+    case 12: name_off = 12; break;                                  /* FileNamesInformation */
+    case 37: name_off = 104; break;                                 /* FileIdBothDirectoryInformation */
+    case 38: name_off = 80; break;                                  /* FileIdFullDirectoryInformation */
+    default: w64_log("[ntdll] NtQueryDirectoryFile class %u not supported", cls); RET(0xC0000003u);
+    }
+    char mask[512] = "";
+    if (umask && rd64(umask + 8)) {
+        char *m = w16_to_utf8((const uint16_t *)(uintptr_t)rd64(umask + 8), rd16(umask) / 2);
+        snprintf(mask, sizeof mask, "%s", m); free(m);
+    }
+    int first = !o->dirp;
+    if (!o->dirp || restart) { if (o->dirp) closedir(o->dirp); o->dirp = opendir(o->path); }
+    if (!o->dirp) RET(0xC0000034u);                                 /* STATUS_OBJECT_NAME_NOT_FOUND */
+    uint32_t off = 0, prev = (uint32_t)-1, n = 0;
+    for (;;) {
+        long pos = telldir(o->dirp);
+        struct dirent *de = readdir(o->dirp);
+        if (!de) break;
+        if (mask[0] && strcmp(mask, "*") && !wild_match(mask, de->d_name)) continue;
+        uint16_t wname[520];
+        utf8_to_w16(de->d_name, wname, 520);
+        uint32_t nl = (uint32_t)w16len(wname) * 2;
+        uint32_t need = (name_off + nl + 7) & ~7u;
+        if (off + name_off + nl > len) { seekdir(o->dirp, pos); break; }
+        char full[2048];
+        snprintf(full, sizeof full, "%s/%s", o->path, de->d_name);
+        struct stat st;
+        if (stat(full, &st)) memset(&st, 0, sizeof st);
+        uint64_t e = buf + off;
+        memset((void *)(uintptr_t)e, 0, name_off);
+        if (cls == 12) { wr32(e + 8, nl); }
+        else {
+            uint64_t ct = ft_from_ts(st.st_ctim), at = ft_from_ts(st.st_atim), mt = ft_from_ts(st.st_mtim);
+            wr64(e + 8, mt); wr64(e + 16, at); wr64(e + 24, mt); wr64(e + 32, ct);
+            uint64_t size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
+            wr64(e + 40, size); wr64(e + 48, (size + 4095) & ~4095ull);
+            wr32(e + 56, attrs_of(&st, de->d_name)); wr32(e + 60, nl);
+            if (cls == 37 || cls == 38) wr64(e + (cls == 38 ? 72 : 96), (uint64_t)st.st_ino);
+        }
+        memcpy((void *)(uintptr_t)(e + name_off), wname, nl);
+        if (prev != (uint32_t)-1) wr32(buf + prev, off - prev);
+        prev = off; off += need; n++;
+        if (single) break;
+    }
+    uint32_t status = 0;
+    if (!n) status = (first && !mask[0]) ? 0xC000000Fu /* NO_SUCH_FILE */ : 0x80000006u /* NO_MORE_FILES */;
+    if (!n && off == 0 && len < name_off + 2) status = 0x80000005u;            /* BUFFER_OVERFLOW */
+    if (iosb) { wr64(iosb, status); wr64(iosb + 8, prev == (uint32_t)-1 ? 0 : off); }
+    RET(status);
+}
+/* NtCreateFile(PHANDLE, access, OBJECT_ATTRIBUTES*, IO_STATUS_BLOCK*, allocsize, attrs, share,
+ * disposition, options, ea, ealen): .NET opens directories for enumeration with it. NT path
+ * "\??\C:\..." (optionally relative to OBJECT_ATTRIBUTES.RootDirectory). */
+static void NtCreateFile_(CPU *c)
+{
+    uint64_t oa = A(2), iosb = A(3);
+    uint32_t access = AU(1), disp = (uint32_t)w64_arg(c, 7), opts = (uint32_t)w64_arg(c, 8);
+    uint64_t us = rd64(oa + 16), root = rd64(oa + 8);
+    if (!us) RET(0xC000000Du);                                       /* STATUS_INVALID_PARAMETER */
+    char *u = w16_to_utf8((const uint16_t *)(uintptr_t)rd64(us + 8), rd16(us) / 2);
+    char *win = u;
+    if (!strncmp(win, "\\??\\", 4) || !strncmp(win, "\\\\?\\", 4)) win += 4;
+    char p[1024];
+    fobj_t *r = root ? fobj(root) : NULL;
+    if (r) snprintf(p, sizeof p, "%s/%s", r->path, win);
+    else w64_host_path(win, p, sizeof p);
+    for (char *q = p; *q; q++) if (*q == '\\') *q = '/';
+    static const uint32_t w32disp[] = { 2, 3, 1, 4, 5, 2 };    /* SUPERSEDE..OVERWRITE_IF -> Win32 */
+    uint32_t flags = (opts & 0x1) ? 0x02000000 : 0;               /* FILE_DIRECTORY_FILE: open dirs */
+    uint64_t h = open_file(p, access, disp <= 5 ? w32disp[disp] : 3, flags);
+    uint32_t st = 0;
+    if (h == INVALID_HANDLE) {
+        uint32_t e = w64_get_last_error();
+        st = e == 2 ? 0xC0000034u : e == 3 ? 0xC000003Au : e == 5 ? 0xC0000022u : e == 80 ? 0xC0000035u : 0xC0000001u;
+    } else if ((opts & 0x1) && !fobj(h)->is_dir) {                /* wanted a directory */
+        fobj_t *o = fobj(h); close(o->fd); free(o); w64_handle_close(h); h = 0; st = 0xC0000103u;  /* NOT_A_DIRECTORY */
+    }
+    if (st == 0) wr64(A(0), h);
+    if (iosb) { wr64(iosb, st); wr64(iosb + 8, st ? 0 : 1 /* FILE_OPENED */); }
+    if (w64_trace || st) w64_log("[ntdll] NtCreateFile %s (%s) -> %#x", u, p, st);
+    free(u);
+    RET(st);
+}
+static void NtClose_(CPU *c)
+{
+    uint64_t h = A(0);
+    fobj_t *o = w64_handle_get(h, H_FILE);
+    if (o) { if (o->dirp) closedir(o->dirp); close(o->fd); free(o); w64_handle_close(h); RET(0); }
+    if (w64_handle_type(h) != H_FREE) w64_handle_close(h);
+    RET(0);
+}
+static void RtlNtStatusToDosError_(CPU *c)
+{
+    uint32_t s = AU(0);
+    switch (s) {
+    case 0: RET(0);
+    case 0x80000006u: RET(18);              /* ERROR_NO_MORE_FILES */
+    case 0xC000000Fu: case 0xC0000034u: RET(2);
+    case 0xC000003Au: RET(3);
+    case 0xC0000022u: RET(5);
+    case 0xC0000008u: RET(6);
+    case 0x80000005u: RET(234);
+    }
+    RET(317);                               /* ERROR_MR_MID_NOT_FOUND */
+}
+
 /* ------------------------------------------------------------------ CloseHandle */
 int w64_close_waitable(uint64_t h);
 static void CloseHandle_(CPU *c)
 {
     uint64_t h = A(0);
     fobj_t *o = w64_handle_get(h, H_FILE);
-    if (o) { close(o->fd); free(o); w64_handle_close(h); RET(1); }
+    if (o) { if (o->dirp) closedir(o->dirp); close(o->fd); free(o); w64_handle_close(h); RET(1); }
     mapobj_t *m = w64_handle_get(h, H_MAPPING);
     if (m) { free(m); w64_handle_close(h); RET(1); }
     if (w64_close_waitable(h)) RET(1);
@@ -879,6 +1015,8 @@ static const w64_export_t k32_file_exports[] = {
     { "KERNEL32.dll", "DeviceIoControl", DeviceIoControl_ },
     { "KERNEL32.dll", "GetOverlappedResult", GetOverlappedResult_ },
     { "KERNEL32.dll", "CancelIo", CancelIo_ },
+    { "ntdll.dll", "NtQueryDirectoryFile", NtQueryDirectoryFile_ },
+    { "ntdll.dll", "NtCreateFile", NtCreateFile_ }, { "ntdll.dll", "NtClose", NtClose_ }, { "ntdll.dll", "RtlNtStatusToDosError", RtlNtStatusToDosError_ },
     { 0 }
 };
 

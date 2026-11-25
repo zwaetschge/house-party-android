@@ -408,7 +408,26 @@ static void EnumDisplayMonitors_(CPU *c)
 }
 /* DEVMODEW: dmSize 68, dmFields 72, dmBitsPerPel 168, dmPelsWidth 172, dmPelsHeight 176, dmDisplayFrequency 184 (220 bytes)
  * DEVMODEA: dmSize 36, dmFields 40, dmBitsPerPel 104, dmPelsWidth 108, dmPelsHeight 112, dmDisplayFrequency 120 (156 bytes) */
-static void fill_devmode(uint64_t d, int wide)
+/* Display modes: the standard desktop modes that fit, then the screen itself (the render surface
+ * on Android). A single 16:10 mode made House Party's own resolution list come out empty, and the
+ * game then asked for 1x1. Shared with DXGI (gfx/dxvk/hp_wsi.cpp, w64_user32_mode). */
+static const uint16_t g_modes[][2] = {
+    { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 },
+    { 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 2560, 1600 }, { 3840, 2160 },
+};
+int w64_user32_mode(int i, int *w, int *h)
+{
+    screen_init();
+    int n = 0, have_screen = 0;
+    for (size_t k = 0; k < sizeof g_modes / sizeof *g_modes; k++) {
+        if (g_modes[k][0] > g_sw || g_modes[k][1] > g_sh) continue;
+        if (g_modes[k][0] == g_sw && g_modes[k][1] == g_sh) have_screen = 1;
+        if (n++ == i) { *w = g_modes[k][0]; *h = g_modes[k][1]; return 1; }
+    }
+    if (!have_screen && n == i) { *w = g_sw; *h = g_sh; return 1; }
+    return 0;
+}
+static void fill_devmode(uint64_t d, int wide, int w, int h)
 {
     screen_init();
     uint32_t size = wide ? 220 : 156, osz = wide ? 68 : 36, ofl = wide ? 72 : 40, obpp = wide ? 168 : 104;
@@ -417,13 +436,25 @@ static void fill_devmode(uint64_t d, int wide)
     wr16(d + osz, (uint16_t)size);
     wr32(d + ofl, 0x40000 | 0x80000 | 0x100000 | 0x400000);   /* BITSPERPEL | PELSWIDTH | PELSHEIGHT | DISPLAYFREQUENCY */
     wr32(d + obpp, 32);
-    wr32(d + obpp + 4, (uint32_t)g_sw);
-    wr32(d + obpp + 8, (uint32_t)g_sh);
+    wr32(d + obpp + 4, (uint32_t)w);
+    wr32(d + obpp + 8, (uint32_t)h);
     wr32(d + obpp + 16, (uint32_t)g_hz);
 }
-/* EnumDisplaySettings(name, mode, DEVMODE*): one mode - the screen (ENUM_CURRENT/REGISTRY_SETTINGS = -1/-2) */
-static void EnumDisplaySettingsW_(CPU *c) { int m = AI(1); if (m > 0) RET(0); fill_devmode(A(2), 1); RET(1); }
-static void EnumDisplaySettingsA_(CPU *c) { int m = AI(1); if (m > 0) RET(0); fill_devmode(A(2), 0); RET(1); }
+/* EnumDisplaySettings(name, mode, DEVMODE*): ENUM_CURRENT/REGISTRY_SETTINGS (-1/-2) = the screen */
+static void enum_display(CPU *c, int wide)
+{
+    int m = AI(1), w, h;
+    screen_init();
+    static int logged;
+    if (logged < 40) { logged++; w64_log("[user32] EnumDisplaySettings%s(%s, %d) screen %dx%d", wide ? "W" : "A",
+                                          A(0) ? "name" : "NULL", m, g_sw, g_sh); }
+    if (m < 0) { fill_devmode(A(2), wide, g_sw, g_sh); RET(1); }
+    if (!w64_user32_mode(m, &w, &h)) RET(0);
+    fill_devmode(A(2), wide, w, h);
+    RET(1);
+}
+static void EnumDisplaySettingsW_(CPU *c) { enum_display(c, 1); }
+static void EnumDisplaySettingsA_(CPU *c) { enum_display(c, 0); }
 /* DISPLAY_DEVICEA: cb 0, DeviceName[32] 4, DeviceString[128] 36, StateFlags 164, DeviceID[128] 168, DeviceKey[128] 296 */
 static void EnumDisplayDevicesA_(CPU *c)
 {
@@ -435,7 +466,53 @@ static void EnumDisplayDevicesA_(CPU *c)
     wr32(d + 164, 1 | 4);                                 /* ATTACHED_TO_DESKTOP | PRIMARY_DEVICE */
     RET(1);
 }
-static void DisplayConfigFail_(CPU *c) { RET(50); }      /* ERROR_NOT_SUPPORTED: Unity falls back to EnumDisplaySettings */
+/* Display configuration API: one adapter, one source (\\.\DISPLAY1), one target. Unity builds
+ * Screen.resolutions from the source's GDI name (EnumDisplaySettings(name, i)) only when this works. */
+#define DC_ADAPTER_LO 0x1234u
+static void GetDisplayConfigBufferSizes_(CPU *c) { if (A(1)) wr32(A(1), 1); if (A(2)) wr32(A(2), 2); RET(0); }
+static void QueryDisplayConfig_(CPU *c)       /* (flags, *npath, path[], *nmode, mode[], topology*) */
+{
+    screen_init();
+    if (!A(1) || !A(3)) RET(87);
+    if (rd32(A(1)) < 1 || rd32(A(3)) < 2) { wr32(A(1), 1); wr32(A(3), 2); RET(122); }
+    uint64_t p = A(2), m = A(4);
+    memset((void *)(uintptr_t)p, 0, 72);
+    wr32(p + 0, DC_ADAPTER_LO); wr32(p + 8, 0); wr32(p + 12, 0); wr32(p + 16, 1);           /* source: id 0, mode 0, in use */
+    wr32(p + 20, DC_ADAPTER_LO); wr32(p + 28, 0x100); wr32(p + 32, 1);                        /* target: id 0x100, mode 1 */
+    wr32(p + 36, 0x80000000u /* INTERNAL */); wr32(p + 40, 1 /* IDENTITY */); wr32(p + 44, 1 /* IDENTITY */);
+    wr32(p + 48, (uint32_t)g_hz); wr32(p + 52, 1); wr32(p + 56, 1 /* PROGRESSIVE */); wr32(p + 60, 1); wr32(p + 64, 1);
+    wr32(p + 68, 1 /* DISPLAYCONFIG_PATH_ACTIVE */);
+    memset((void *)(uintptr_t)m, 0, 128);
+    wr32(m + 0, 1 /* SOURCE */); wr32(m + 4, 0); wr32(m + 8, DC_ADAPTER_LO);
+    wr32(m + 16, (uint32_t)g_sw); wr32(m + 20, (uint32_t)g_sh); wr32(m + 24, 4 /* 32BPP */);
+    uint64_t t = m + 64;
+    wr32(t + 0, 2 /* TARGET */); wr32(t + 4, 0x100); wr32(t + 8, DC_ADAPTER_LO);
+    wr64(t + 16, (uint64_t)g_sw * g_sh * g_hz);
+    wr32(t + 24, (uint32_t)g_hz * g_sh); wr32(t + 28, 1);                                     /* hsync */
+    wr32(t + 32, (uint32_t)g_hz); wr32(t + 36, 1);                                              /* vsync */
+    wr32(t + 40, (uint32_t)g_sw); wr32(t + 44, (uint32_t)g_sh); wr32(t + 48, (uint32_t)g_sw); wr32(t + 52, (uint32_t)g_sh);
+    wr32(t + 56, 255); wr32(t + 60, 1);
+    wr32(A(1), 1); wr32(A(3), 2);
+    if (A(5)) wr32(A(5), 1 /* DISPLAYCONFIG_TOPOLOGY_INTERNAL */);
+    RET(0);
+}
+static void DisplayConfigGetDeviceInfo_(CPU *c)  /* (DISPLAYCONFIG_DEVICE_INFO_HEADER*) */
+{
+    uint64_t h = A(0);
+    uint32_t type = rd32(h), size = rd32(h + 4);
+    if (type == 1 && size >= 84) {                  /* GET_SOURCE_NAME: viewGdiDeviceName[32] at 20 */
+        utf8_to_w16("\\\\.\\DISPLAY1", (uint16_t *)(uintptr_t)(h + 20), 32);
+        RET(0);
+    }
+    if (type == 2 && size >= 420) {                 /* GET_TARGET_NAME */
+        memset((void *)(uintptr_t)(h + 20), 0, size - 20);
+        wr32(h + 20, 1 /* friendlyNameFromEdid */); wr32(h + 24, 0x80000000u);
+        utf8_to_w16("Android Display", (uint16_t *)(uintptr_t)(h + 36), 64);
+        utf8_to_w16("\\\\?\\DISPLAY#AND0001#1", (uint16_t *)(uintptr_t)(h + 164), 128);
+        RET(0);
+    }
+    RET(50);                                        /* ERROR_NOT_SUPPORTED for the rest (HDR info...) */
+}
 static void GetSystemMetrics_(CPU *c)
 {
     screen_init();
@@ -773,8 +850,8 @@ static const w64_export_t user32_exports[] = {
     { "USER32.dll", "EnumDisplayMonitors", EnumDisplayMonitors_ },
     { "USER32.dll", "EnumDisplaySettingsW", EnumDisplaySettingsW_ }, { "USER32.dll", "EnumDisplaySettingsA", EnumDisplaySettingsA_ },
     { "USER32.dll", "EnumDisplayDevicesA", EnumDisplayDevicesA_ },
-    { "USER32.dll", "GetDisplayConfigBufferSizes", DisplayConfigFail_ }, { "USER32.dll", "QueryDisplayConfig", DisplayConfigFail_ },
-    { "USER32.dll", "DisplayConfigGetDeviceInfo", DisplayConfigFail_ },
+    { "USER32.dll", "GetDisplayConfigBufferSizes", GetDisplayConfigBufferSizes_ }, { "USER32.dll", "QueryDisplayConfig", QueryDisplayConfig_ },
+    { "USER32.dll", "DisplayConfigGetDeviceInfo", DisplayConfigGetDeviceInfo_ },
     { "USER32.dll", "GetSystemMetrics", GetSystemMetrics_ }, { "USER32.dll", "SystemParametersInfoW", SystemParametersInfoW_ },
     { "USER32.dll", "GetKeyState", GetKeyState_ }, { "USER32.dll", "GetAsyncKeyState", GetAsyncKeyState_ },
     { "USER32.dll", "GetCursorPos", GetCursorPos_ }, { "USER32.dll", "SetCursorPos", SetCursorPos_ },

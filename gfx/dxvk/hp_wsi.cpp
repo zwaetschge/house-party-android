@@ -43,7 +43,9 @@ ANativeWindow* g_window = nullptr;
 Display* g_display = nullptr;
 Window g_xwindow = 0;
 #endif
-HMONITOR monitor() { return reinterpret_cast<HMONITOR>(uintptr_t{1}); }
+// the same HMONITOR as runtime/src/user32.c (HMONITOR_1): Unity pairs the DXGI output with
+// MonitorFromWindow by this value, and lists Screen.resolutions from that output
+HMONITOR monitor() { return reinterpret_cast<HMONITOR>(uintptr_t{0x10001}); }
 bool have_target() {
 #ifdef __ANDROID__
     return g_window != nullptr;
@@ -197,14 +199,13 @@ bool getCurrentDisplayMode(HMONITOR h, WsiMode* m) {
     std::lock_guard<std::mutex> l(g_mu); *m = {g_screen_w, g_screen_h, {60, 1}, 32, false}; return true;
 }
 bool getDesktopDisplayMode(HMONITOR h, WsiMode* m) { return getCurrentDisplayMode(h, m); }
+extern "C" int w64_user32_mode(int i, int* w, int* h);   // runtime/src/user32.c: the same list as EnumDisplaySettings
 bool getDisplayMode(HMONITOR h, uint32_t i, WsiMode* m) {
     if (h != monitor() || !m) return false;
-    static constexpr uint32_t modes[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}};
-    std::lock_guard<std::mutex> l(g_mu);
-    uint32_t n = 0;
-    for (auto& md : modes) { if (md[0] > g_screen_w || md[1] > g_screen_h) continue; if (n++ == i) { *m = {md[0], md[1], {60, 1}, 32, false}; return true; } }
-    if (n == i) { *m = {g_screen_w, g_screen_h, {60, 1}, 32, false}; return true; }
-    return false;
+    int w = 0, hh = 0;
+    if (!w64_user32_mode((int)i, &w, &hh)) return false;
+    *m = {(uint32_t)w, (uint32_t)hh, {60, 1}, 32, false};
+    return true;
 }
 void getWindowSize(HWND window, uint32_t* w, uint32_t* h) {
     std::lock_guard<std::mutex> l(g_mu);
