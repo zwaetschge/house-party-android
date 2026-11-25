@@ -615,6 +615,7 @@ int w64_load(const char *gamedir)
     void *sres = mmap((void *)(uintptr_t)(HLE_BASE & ~0xFFFFull), (size_t)W64_SENT_SLOTS * HLE_STRIDE + 0x10000,
                       PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (sres == MAP_FAILED) w64_log("warning: could not reserve the sentinel range (%s)", strerror(errno));
+    { void w64_fonts_init(void); w64_fonts_init(); }
     if (w64_modules_init(gamedir)) return -1;
     w64_module_t *exe = &g_mods[0];
     uint64_t base = exe->base;
