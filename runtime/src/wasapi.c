@@ -381,6 +381,16 @@ static void *pump_thread(void *arg)
         pthread_mutex_unlock(&cl->mu);
         if (have_sink && cl->started) w64_audio_sink_write(out, (int)n);
         if (ev && cl->started) w64_sem_release(ev);
+        /* level meter for the log: peak and underruns over ~10 s (is FMOD producing sound?) */
+        {
+            static float peak; static unsigned blocks, starved;
+            for (uint32_t i = 0; i < 2 * n; i++) { float a = out[i] < 0 ? -out[i] : out[i]; if (a > peak) peak = a; }
+            if (cl->started && take < n) starved++;
+            if (++blocks >= 1000) {
+                w64_log("[wasapi] last 10 s: peak %.3f, %u of %u blocks short, volume %.2f", peak, starved, blocks, cl->volume);
+                peak = 0; blocks = starved = 0;
+            }
+        }
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
     }
     return NULL;

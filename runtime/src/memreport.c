@@ -63,12 +63,39 @@ static void quit_trigger(void)
     w64_log("[mem] quit requested: WM_CLOSE");
     w64_user32_post_input(0x0010 /* WM_CLOSE */, 0, 0);
 }
+/* W64_PEEK="<global va>+<offset>:<f|i>,...": each report logs the value at *(<global>) + offset
+ * (a pointer global of the game, e.g. Unity's TimeManager) as float or int */
+static void peek(void)
+{
+    const char *e = getenv("W64_PEEK");
+    if (!e) return;
+    char buf[512], out[2048];
+    snprintf(buf, sizeof buf, "%s", e);
+    int o = 0;
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        unsigned long long g = 0, off = 0; char ty = 'f';
+        if (sscanf(tok, "%llx+%llx:%c", &g, &off, &ty) < 2) continue;
+        uint64_t base = 0; if (g) memcpy(&base, (void *)(uintptr_t)g, 8);
+        if (!base) { o += snprintf(out + o, sizeof out - (size_t)o, " %s=null", tok); continue; }
+        if (ty == 'd') {              /* "<g>+<off>:d<n>": n doubles */
+            int n = atoi(strchr(tok, ':') + 2); if (n < 1) n = 1; if (n > 24) n = 24;
+            o += snprintf(out + o, sizeof out - (size_t)o, " %llx:", off);
+            for (int k = 0; k < n && o < (int)sizeof out - 40; k++) { double v; memcpy(&v, (void *)(uintptr_t)(base + off + 8 * k), 8); o += snprintf(out + o, sizeof out - (size_t)o, " %.6g", v); }
+            continue;
+        }
+        if (ty == 'i') { int32_t v; memcpy(&v, (void *)(uintptr_t)(base + off), 4); o += snprintf(out + o, sizeof out - (size_t)o, " %s=%d", tok, v); }
+        else { float v; memcpy(&v, (void *)(uintptr_t)(base + off), 4); o += snprintf(out + o, sizeof out - (size_t)o, " %s=%g", tok, v); }
+        if (o > (int)sizeof out - 80) break;
+    }
+    w64_log("[peek]%s", out);
+}
 static void *memreport_thread(void *arg)
 {
     int secs = (int)(intptr_t)arg;
     for (int t = 0;; t++) {
         sleep(1);
         quit_trigger();
+        if (getenv("W64_PEEK") && t % 2 == 1) peek();
         if (t % secs == secs - 1) { report(); if (getenv("HP_RESLOG")) hp_reslog_report(); }
     }
     return NULL;
