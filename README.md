@@ -11,7 +11,7 @@ no Wine, no Box64. **No game data is included** – you need your own copy of th
 - Your own GOG installation of House Party **1.5.2.14040** (the DLCs are optional). The launcher checks
   HouseParty.exe, UnityPlayer.dll and GameAssembly.dll by SHA-256.
 - An arm64 Android device with Vulkan 1.1 and **a lot of RAM**: the game needs about 5–7 GB.
-  - Tested: AYN Odin 3 (Snapdragon 8 Elite, 24 GB): main menu ~50 fps, in the house ~18–25 fps.
+  - Tested: AYN Odin 3 (Snapdragon 8 Elite, 24 GB): main menu ~60 fps, intro ~30 fps, in the house ~16–26 fps.
   - Galaxy Tab S8 Ultra (8 GB): reaches the house, but swaps heavily (~3 fps) and Android ends the
     game after a few minutes. Devices with 8 GB are too small for this game.
 
@@ -29,7 +29,7 @@ HouseParty.exe, UnityPlayer.dll, GameAssembly.dll and HouseParty_Data), or copy 
 ## Known limitations
 - In-game web pages (Vuplex/Chromium) are not available.
 - GOG Galaxy (achievements, cloud saves) is not available.
-- Performance in the house is CPU-bound (~18–25 fps on a Snapdragon 8 Elite).
+- In the house the GPU is the limit (~16–26 fps on a Snapdragon 8 Elite at 1280x720).
 
 ## Building
 See `AGENTS.md` (pipeline, Docker images, debug switches) and `port/RECOMP_STATUS.md` (what was fixed and
@@ -45,7 +45,7 @@ DXVK auf Vulkan. Kein Emulator, kein Wine, kein Box64. **Keine Spieldaten enthal
 deine eigene Kopie.
 
 - Benötigt: eigene GOG-Installation **1.5.2.14040** (DLCs optional) und ein Gerät mit **viel RAM**
-  (das Spiel braucht 5–7 GB). Getestet: Odin 3 (24 GB) – Menü ~50 fps, im Haus ~18–25 fps. Auf dem
+  (das Spiel braucht 5–7 GB). Getestet: Odin 3 (24 GB) – Menü ~60 fps, Intro ~30 fps, im Haus ~16–26 fps. Auf dem
   Tab S8 Ultra (8 GB) reicht der Speicher nicht.
 - Spieldaten: in der App „Spieldaten importieren (Ordner wählen)“ oder den Spielordner nach
   `Android/obb/ch.plum.houseparty/` kopieren.
