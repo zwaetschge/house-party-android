@@ -188,7 +188,7 @@ index ee47c89..4dc1d54 100644
      # Stored code pointers first: these are entries the disassembler could not
      # have found, and adding them before the closure loop means their own
 diff --git a/tools/lift/lift64_cpu.py b/tools/lift/lift64_cpu.py
-index 7bbe9ab..5ac2390 100644
+index 7bbe9ab..553a830 100644
 --- a/tools/lift/lift64_cpu.py
 +++ b/tools/lift/lift64_cpu.py
 @@ -183,7 +183,7 @@ SSE64_EXTRA = (
@@ -200,6 +200,15 @@ index 7bbe9ab..5ac2390 100644
                   'rsqrtps', 'rsqrtss', 'rcpss', 'cvtdq2pd',
                   'movlps', 'movhps', 'movlpd', 'movhpd',
                   'cvtsi2ssl', 'cvtsi2sdl', 'cvtsi2ssq', 'cvtsi2sdq',
+@@ -279,7 +279,7 @@ SSE64_MOV128 = frozenset({'movntdqa', 'lddqu'})
+ 
+ PINTEGER_MISC = frozenset({
+     'pmullw', 'pmulhw', 'pmulhuw', 'pmaddwd', 'pavgb', 'pavgw',
+-    'pmovmskb', 'pslldq', 'psrldq', 'pextrw', 'pinsrw', 'pshufb',
++    'pmovmskb', 'pslldq', 'psrldq', 'pextrw', 'pinsrw', 'pshufb', 'psadbw',
+ })
+ 
+ SSE64_MNEMONICS = (SSE_MNEMONICS | SSE64_EXTRA
 @@ -289,6 +289,33 @@ SSE64_MNEMONICS = (SSE_MNEMONICS | SSE64_EXTRA
                     | SSE64_MOV128)
  
@@ -234,7 +243,203 @@ index 7bbe9ab..5ac2390 100644
  class Lifter:
      def __init__(self, image_size, read_va=None, image_base=None):
          self.image_lo = IMAGE_BASE if image_base is None else image_base
-@@ -821,6 +848,16 @@ class Lifter:
+@@ -477,6 +504,177 @@ class Lifter:
+             'jrcxz': '(c->rcx == 0)', 'jecxz': '(R32(c->rcx) == 0)',
+         }.get(m)
+ 
++    # ---- MMX --------------------------------------------------------------
++    # House Party (UnityPlayer's image scalers) runs MMX. mm0-7 are CPU state of their own here
++    # (c->mm[], XMM-typed, low 64 bits used); the x87 aliasing does not matter because x87 is not
++    # modelled. Same lane semantics as the SSE forms at half the width - written out separately
++    # because the "high" unpacks and the packs are not the low half of their 128-bit versions.
++    def _is_mm(self, op):
++        return op.type == X86_OP_REG and re.fullmatch(r'mm[0-7]', self.rname(op.reg)) is not None
++
++    def is_mmx(self, insn):
++        return insn.mnemonic in ('emms', 'femms') or any(self._is_mm(o) for o in insn.operands)
++
++    def _mi(self, op):
++        if not self._is_mm(op):
++            raise NotImplementedError('not an mm operand')
++        return int(self.rname(op.reg)[2:])
++
++    def _mv(self, insn, op):
++        if self._is_mm(op):
++            return 'c->mm[%d]' % self._mi(op)
++        if op.type == X86_OP_MEM:
++            return 'rdmm(%s)' % self.addr_expr(insn, op)
++        raise NotImplementedError('mmx source')
++
++    def mmx(self, insn):
++        m = insn.mnemonic
++        ops = insn.operands
++        ea = insn.address
++        if m in ('emms', 'femms'):
++            return ['/* emms: x87 tag word not modelled */']
++        d = ops[0]
++        s = ops[1] if len(ops) > 1 else None
++        lanes = {'u8': 8, 'i8': 8, 'u16': 4, 'i16': 4, 'u32': 2, 'i32': 2, 'u64': 1}
++
++        def two(body_fmt, fld, k):
++            n = lanes[fld]
++            out = ['{ XMM _d = c->mm[%d], _s = %s;' % (k, self._mv(insn, s))]
++            for i in range(n):
++                out.append(body_fmt % {'k': k, 'i': i, 'f': fld})
++            out.append(' }')
++            return [''.join(out)]
++
++        if m in ('movd', 'movq', 'movntq'):
++            if self._is_mm(d):
++                k = self._mi(d)
++                if s.type == X86_OP_REG and self._is_mm(s):
++                    return ['c->mm[%d].u64[0] = c->mm[%d].u64[0];' % (k, self._mi(s))]
++                if s.type == X86_OP_REG and self._is_xmm(s):
++                    return ['c->mm[%d].u64[0] = c->xmm[%d].u64[0];' % (k, self._xi(s))]
++                if m == 'movd':
++                    return ['c->mm[%d].u64[0] = (uint32_t)(%s); c->mm[%d].u64[1] = 0;' % (k, self.src(insn, s), k)]
++                if s.type == X86_OP_REG:
++                    return ['c->mm[%d].u64[0] = %s; c->mm[%d].u64[1] = 0;' % (k, reg_read(self.rname(s.reg)), k)]
++                return ['c->mm[%d].u64[0] = rd64(%s); c->mm[%d].u64[1] = 0;' % (k, self.addr_expr(insn, s), k)]
++            j = self._mi(s)
++            if m == 'movd':
++                return [self.dst_write(insn, d, 'c->mm[%d].u32[0]' % j)]
++            if d.type == X86_OP_REG and self._is_xmm(d):
++                return ['c->xmm[%d].u64[0] = c->mm[%d].u64[0]; c->xmm[%d].u64[1] = 0;' % (self._xi(d), j, self._xi(d))]
++            if d.type == X86_OP_REG:
++                return [reg_write(self.rname(d.reg), 'c->mm[%d].u64[0]' % j)]
++            return ['wr64(%s, c->mm[%d].u64[0]);' % (self.addr_expr(insn, d), j)]
++        if m == 'movq2dq':
++            return ['c->xmm[%d].u64[0] = c->mm[%d].u64[0]; c->xmm[%d].u64[1] = 0;' % (self._xi(d), self._mi(s), self._xi(d))]
++        if m == 'movdq2q':
++            return ['c->mm[%d].u64[0] = c->xmm[%d].u64[0];' % (self._mi(d), self._xi(s))]
++
++        k = self._mi(d) if self._is_mm(d) else None
++        if m in ('pand', 'por', 'pxor', 'pandn'):
++            expr = {'pand': '_d.u64[0] & _s.u64[0]', 'por': '_d.u64[0] | _s.u64[0]',
++                    'pxor': '_d.u64[0] ^ _s.u64[0]', 'pandn': '~_d.u64[0] & _s.u64[0]'}[m]
++            return ['{ XMM _d = c->mm[%d], _s = %s; c->mm[%d].u64[0] = %s; }' % (k, self._mv(insn, s), k, expr)]
++        if m in PLANE:
++            fld, _n, op = PLANE[m]
++            return two(' c->mm[%%(k)d].%%(f)s[%%(i)d] = _d.%%(f)s[%%(i)d] %s _s.%%(f)s[%%(i)d];' % op, fld, k)
++        if m in PSAT:
++            fld, _n, _sg, add, lo, hi = PSAT[m]
++            cast = ('int%s_t' if fld[0] == 'i' else 'uint%s_t') % fld[1:]
++            body = (' { int64_t _v = (int64_t)_d.%%(f)s[%%(i)d] %s (int64_t)_s.%%(f)s[%%(i)d];'
++                    ' c->mm[%%(k)d].%%(f)s[%%(i)d] = (%s)(_v < %d ? %d : _v > %d ? %d : _v); }'
++                    % ('+' if add else '-', cast, lo, lo, hi, hi))
++            return two(body, fld, k)
++        if m in PCMP:
++            fld, _n, op = PCMP[m]
++            ufld = 'u' + fld[1:]
++            ones = (1 << {'u8': 8, 'i8': 8, 'u16': 16, 'i16': 16, 'u32': 32, 'i32': 32}[fld]) - 1
++            body = (' c->mm[%%(k)d].%s[%%(i)d] = (_d.%%(f)s[%%(i)d] %s _s.%%(f)s[%%(i)d]) ? UINT64_C(%d) : 0;'
++                    % (ufld, op, ones))
++            return two(body, fld, k)
++        if m in PMINMAX:
++            fld, _n, op = PMINMAX[m]
++            body = (' c->mm[%%(k)d].%%(f)s[%%(i)d] = _d.%%(f)s[%%(i)d] %s _s.%%(f)s[%%(i)d] ? _d.%%(f)s[%%(i)d] : _s.%%(f)s[%%(i)d];' % op)
++            return two(body, fld, k)
++        if m in ('pmullw', 'pmulhw', 'pmulhuw'):
++            fld = 'u16' if m == 'pmulhuw' else 'i16'
++            sh = 0 if m == 'pmullw' else 16
++            body = (' c->mm[%%(k)d].u16[%%(i)d] = (uint16_t)(((int32_t)_d.%%(f)s[%%(i)d] * (int32_t)_s.%%(f)s[%%(i)d]) >> %d);' % sh)
++            return two(body, fld, k)
++        if m == 'pmaddwd':
++            body = (' c->mm[%(k)d].i32[%(i)d] = (int32_t)_d.i16[2*%(i)d] * _s.i16[2*%(i)d] + (int32_t)_d.i16[2*%(i)d+1] * _s.i16[2*%(i)d+1];')
++            return two(body, 'i32', k)
++        if m in ('pavgb', 'pavgw'):
++            fld, cast = ('u8', 'uint8_t') if m == 'pavgb' else ('u16', 'uint16_t')
++            body = ' c->mm[%%(k)d].%%(f)s[%%(i)d] = (%s)(((uint32_t)_d.%%(f)s[%%(i)d] + _s.%%(f)s[%%(i)d] + 1) >> 1);' % cast
++            return two(body, fld, k)
++        if m == 'pmuludq':
++            return ['{ XMM _d = c->mm[%d], _s = %s; c->mm[%d].u64[0] = (uint64_t)_d.u32[0] * _s.u32[0]; }'
++                    % (k, self._mv(insn, s), k)]
++        if m == 'psadbw':
++            terms = ' + '.join('(_d.u8[%d] > _s.u8[%d] ? _d.u8[%d] - _s.u8[%d] : _s.u8[%d] - _d.u8[%d])' % ((i,) * 6) for i in range(8))
++            return ['{ XMM _d = c->mm[%d], _s = %s; c->mm[%d].u64[0] = (uint64_t)(%s); }' % (k, self._mv(insn, s), k, terms)]
++        if m == 'pshufw':
++            imm = ops[2].imm & 0xFF
++            out = ['{ XMM _s = %s;' % self._mv(insn, s)]
++            for i in range(4):
++                out.append(' c->mm[%d].u16[%d] = _s.u16[%d];' % (k, i, (imm >> (2 * i)) & 3))
++            out.append(' }')
++            return [''.join(out)]
++        if m == 'pextrw':
++            return [self.dst_write(insn, d, '(uint32_t)c->mm[%d].u16[%d]' % (self._mi(s), ops[2].imm & 3))]
++        if m == 'pinsrw':
++            return ['c->mm[%d].u16[%d] = (uint16_t)(%s);' % (k, ops[2].imm & 3, self.src(insn, s))]
++        if m == 'pmovmskb':
++            j = self._mi(s)
++            expr = ' | '.join('((uint32_t)(c->mm[%d].u8[%d] >> 7) << %d)' % (j, i, i) for i in range(8))
++            return [self.dst_write(insn, d, '(%s)' % expr)]
++        if m in PUNPCK:
++            fld, n128, base128 = PUNPCK[m]
++            n = lanes[fld] // 2
++            base = 0 if base128 == 0 else n
++            out = ['{ XMM _d = c->mm[%d], _s = %s;' % (k, self._mv(insn, s))]
++            for i in range(n):
++                out.append(' c->mm[%d].%s[%d] = _d.%s[%d];' % (k, fld, 2 * i, fld, base + i))
++                out.append(' c->mm[%d].%s[%d] = _s.%s[%d];' % (k, fld, 2 * i + 1, fld, base + i))
++            out.append(' }')
++            return [''.join(out)]
++        if m in PACK:
++            sf, df, _n, lo, hi = PACK[m]
++            n = lanes[sf]
++            cast = ('int%s_t' if df[0] == 'i' else 'uint%s_t') % df[1:]
++            out = ['{ XMM _d = c->mm[%d], _s = %s; int64_t _v;' % (k, self._mv(insn, s))]
++            for i in range(2 * n):
++                src, j = ('_d', i) if i < n else ('_s', i - n)
++                out.append(' _v = %s.%s[%d]; c->mm[%d].%s[%d] = (%s)(_v < %d ? %d : _v > %d ? %d : _v);'
++                           % (src, sf, j, k, df, i, cast, lo, lo, hi, hi))
++            out.append(' }')
++            return [''.join(out)]
++        if m in PSHIFT:
++            fld, _n, kind = PSHIFT[m]
++            if s.type == X86_OP_IMM:
++                cnt = 'UINT64_C(%d)' % (s.imm & 0xFF)
++            elif self._is_mm(s):
++                cnt = 'c->mm[%d].u64[0]' % self._mi(s)
++            elif s.type == X86_OP_MEM:
++                cnt = 'rd64(%s)' % self.addr_expr(insn, s)
++            else:
++                return [_todo(ea, '%s %s' % (m, insn.op_str))]
++            width = {'u16': 16, 'i16': 16, 'u32': 32, 'i32': 32, 'u64': 64}[fld]
++            out = ['{ uint64_t _n = %s;' % cnt]
++            if kind == 'a':
++                out.append(' if (_n > %d) _n = %d;' % (width - 1, width - 1))
++                body = ' c->mm[%d].%s[%%d] = (%s)(c->mm[%d].%s[%%d] >> _n);' % (k, fld, fld.replace('i', 'int') + '_t', k, fld)
++            else:
++                out.append(' if (_n > %d) _n = %d;' % (width, width))
++                op = '<<' if kind == 'l' else '>>'
++                body = ' c->mm[%d].%s[%%d] = _n == %d ? 0 : (c->mm[%d].%s[%%d] %s _n);' % (k, fld, width, k, fld, op)
++            for i in range(lanes[fld]):
++                out.append(body % (i, i))
++            out.append(' }')
++            return [''.join(out)]
++        return [_todo(ea, '%s %s (MMX form not modelled)' % (m, insn.op_str))]
++
+     # ---- SSE --------------------------------------------------------------
+     def _is_xmm(self, op):
+         return op.type == X86_OP_REG and self.rname(op.reg).startswith('xmm')
+@@ -594,6 +792,17 @@ class Lifter:
+             out.append(' }')
+             return [''.join(out)]
+ 
++        if m == 'psadbw':
++            # sum of absolute byte differences per 64-bit half, into its low word
++            k = self._xi(d)
++            out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
++            for h in range(2):
++                terms = ' + '.join('(_d.u8[%d] > _s.u8[%d] ? _d.u8[%d] - _s.u8[%d] : _s.u8[%d] - _d.u8[%d])'
++                                   % ((8 * h + i,) * 6) for i in range(8))
++                out.append(' c->xmm[%d].u64[%d] = (uint64_t)(%s);' % (k, h, terms))
++            out.append(' }')
++            return [''.join(out)]
++
+         if m == 'pmaddwd':
+             k = self._xi(d)
+             out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
+@@ -821,6 +1030,16 @@ class Lifter:
              rd_ = self._sd if wide else self._ss
              return ['%s = %s(%s);' % (rd_(insn, d), 'sqrt' if wide else 'sqrtf',
                                        rd_(insn, s))]
@@ -251,7 +456,7 @@ index 7bbe9ab..5ac2390 100644
          if m == 'sqrtps':
              n = self._xi(d)
              body = ' '.join('c->xmm[%d].f32[%d] = sqrtf(_s.f32[%d]);' % (n, i, i)
-@@ -961,6 +998,13 @@ class Lifter:
+@@ -961,6 +1180,13 @@ class Lifter:
                                  % (n, i, i))
              return ['{ XMM _s = %s; %s }' % (self._xm(insn, s), ' '.join(body))]
  
@@ -265,7 +470,7 @@ index 7bbe9ab..5ac2390 100644
          if m == 'cvtdq2pd':
              # Two ints from the LOW 64 bits, two doubles out.
              n = self._xi(d)
-@@ -1006,8 +1050,36 @@ class Lifter:
+@@ -1006,8 +1232,36 @@ class Lifter:
          ea = insn.address
          nxt = insn.address + insn.size
  
@@ -303,10 +508,12 @@ index 7bbe9ab..5ac2390 100644
  
          # An F3/F2 prefix is only a REP on a string instruction. On anything
          # else it is a hint, and the one that matters is `repz ret` (F3 C3) -
-@@ -1025,6 +1097,14 @@ class Lifter:
+@@ -1025,8 +1279,22 @@ class Lifter:
          def sz0():
              return ops[0].size
  
+-        # x87 and MMX are not modelled - see the module docstring. Caught here
+-        # so they cannot fall through into a same-named integer handler.
 +        # x87 control bookkeeping (Mewgenics: the CRT's setjmp/longjmp save and
 +        # restore the control word next to MXCSR). No x87 arithmetic runs, so like
 +        # stmxcsr/ldmxcsr above: report the x64 default control word, ignore loads.
@@ -315,10 +522,18 @@ index 7bbe9ab..5ac2390 100644
 +        if m in ('fldcw', 'fnclex', 'fclex', 'fninit', 'finit', 'fwait', 'wait'):
 +            return ['/* %s: x87 control state not modelled */' % m]
 +
-         # x87 and MMX are not modelled - see the module docstring. Caught here
-         # so they cannot fall through into a same-named integer handler.
++        if self.is_mmx(insn):
++            try:
++                return self.mmx(insn)
++            except NotImplementedError as e:
++                return [_todo(ea, '%s %s [%s]' % (m, insn.op_str, e))]
++
++        # x87 is not modelled - see the module docstring. Caught here
++        # so it cannot fall through into a same-named integer handler.
          if m[0] == 'f' and m not in ('fs',):
-@@ -1141,6 +1221,11 @@ class Lifter:
+             return [_todo(ea, '%s %s (x87 not modelled)' % (m, insn.op_str))]
+ 
+@@ -1141,6 +1409,11 @@ class Lifter:
              fn = {'shl': 'op_shl', 'sal': 'op_shl', 'shr': 'op_shr', 'sar': 'op_sar'}[m]
              return [self.dst_write(insn, d, '%s(c, %s, %s, %d)'
                                     % (fn, self._read_dst(insn, d), cnt, d.size))]
@@ -330,7 +545,7 @@ index 7bbe9ab..5ac2390 100644
          if m in ('rol', 'ror'):
              d = ops[0]
              cnt = self.src(insn, ops[1]) if len(ops) > 1 else '1'
-@@ -1164,6 +1249,10 @@ class Lifter:
+@@ -1164,6 +1437,10 @@ class Lifter:
              return [self.dst_write(insn, d, '%s(c, %s, %s, %d)'
                                     % (fn, self._read_dst(insn, d),
                                        self.src(insn, s), d.size))]
@@ -341,7 +556,7 @@ index 7bbe9ab..5ac2390 100644
          if m in ('bsf', 'bsr'):
              d, s = two()
              fn = 'op_' + m
-@@ -1197,12 +1286,42 @@ class Lifter:
+@@ -1197,12 +1474,42 @@ class Lifter:
  
          if m == 'xchg':
              d, s = two()
@@ -384,7 +599,7 @@ index 7bbe9ab..5ac2390 100644
          if m in ('xadd', 'cmpxchg') and sz0() in (4, 8):
              d, s = two()
              sz = sz0()
-@@ -1247,6 +1366,12 @@ class Lifter:
+@@ -1247,6 +1554,12 @@ class Lifter:
              return ['SET8H(c->rax, (uint8_t)((c->sf<<7)|(c->zf<<6)|(c->af<<4)'
                      '|(c->pf<<2)|2|c->cf));']
  
@@ -397,7 +612,7 @@ index 7bbe9ab..5ac2390 100644
          # ---- multiply / divide ----
          if m == 'mul':
              s = ops[0]
-@@ -1314,14 +1439,18 @@ class Lifter:
+@@ -1314,14 +1627,18 @@ class Lifter:
                  # after setting rdx to the sign extension of rax (cqo) or to
                  # zero, so the 64/64 form below is what actually runs. A genuine
                  # 128-bit numerator would need __int128 and is caught, not guessed.
@@ -423,7 +638,7 @@ index 7bbe9ab..5ac2390 100644
              if sz == 4:
                  if sg:
                      return ['{ int64_t _n=(int64_t)(((uint64_t)R32(c->rdx)<<32)|R32(c->rax));'
-@@ -1435,7 +1564,7 @@ class Lifter:
+@@ -1435,7 +1752,7 @@ class Lifter:
                      % (extra, t.imm)]
  
          # ---- no-ops and flag fiddling ----
@@ -432,7 +647,7 @@ index 7bbe9ab..5ac2390 100644
              return ['/* %s */' % m]
          if m == 'cld':
              return ['/* cld */']
-@@ -1537,7 +1666,7 @@ class Lifter:
+@@ -1537,7 +1854,7 @@ class Lifter:
  
      def lift_function(self, code, start, name=None):
          self.jumptables = {}
@@ -441,7 +656,7 @@ index 7bbe9ab..5ac2390 100644
          end = start + len(code)
  
          # An extent that ends mid-instruction: read the few extra bytes that
-@@ -1550,7 +1679,7 @@ class Lifter:
+@@ -1550,7 +1867,7 @@ class Lifter:
                      extra = self.read_va(tail, (end - tail) + 15)
                  except Exception:
                      extra = b''

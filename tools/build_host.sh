@@ -27,5 +27,12 @@ for f in runtime/src/*.c runtime/include/eh64.c host/main.c gen/modules_table.c;
   o=build/host/rt/$(basename $f .c).o
   if [ ! -f $o ] || [ $f -nt $o ] || [ runtime/src/w64.h -nt $o ] || [ runtime/include/cpu64.h -nt $o ]; then clang $RT -c $f -o $o; fi
 done
-clang -o build/host/hphost build/host/rt/*.o $(ls build/host/*/recomp_*.o) -lpthread -ldl -lm
+# Direct3D 11 bridge over DXVK native (tools/build_dxvk.sh host builds build/dxvk-host/libhp_dxvk.a)
+D=build/dxvk-src
+DX="-DDXVK_NATIVE -DDXVK_PLATFORM_LINUX -DNOMINMAX -I$D -I$D/include -I$D/src/util -I$D/include/native -I$D/include/native/windows -I$D/include/native/directx -I$D/generated"
+for f in gfx/hp_d3d11.cpp; do
+  o=build/host/rt/$(basename $f .cpp).o
+  if [ ! -f $o ] || [ $f -nt $o ]; then clang++ -std=c++17 -O1 -g -w $DX -c $f -o $o; fi
+done
+clang++ -o build/host/hphost build/host/rt/*.o $(ls build/host/*/recomp_*.o) build/dxvk-host/libhp_dxvk.a -lvulkan -lX11 -lpthread -ldl -lm
 ls -la build/host/hphost

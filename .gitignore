@@ -32,3 +32,8 @@ tools/local.env
 *.keystore
 ref/
 gen.new/
+third_party/dxvk-native/
+# DXVK runtime output
+*_d3d11.log
+*_dxgi.log
+*.dxvk-cache

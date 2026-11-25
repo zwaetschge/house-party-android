@@ -60,6 +60,9 @@ typedef struct {
     uint64_t cf, zf, sf, of, pf, af;
     XMM      xmm[16];
     uint32_t mxcsr;
+    /* MMX registers (House Party: UnityPlayer's image scalers), low 64 bits used. Appended so
+     * code lifted before they existed keeps its field offsets. */
+    XMM      mm[8];
 } CPU;
 
 /* ---- partial register access ----
@@ -552,6 +555,7 @@ static inline __attribute__((always_inline)) float  rdss(uint64_t a) { float  f;
 static inline __attribute__((always_inline)) double rdsd(uint64_t a) { double d; memcpy(&d, (const void *)(uintptr_t)a, 8); return d; }
 static inline __attribute__((always_inline)) XMM    rdxm(uint64_t a) { XMM x;    memcpy(&x, (const void *)(uintptr_t)a, 16); return x; }
 static inline __attribute__((always_inline)) float  rdf32(uint64_t a) { return rdss(a); }
+static inline __attribute__((always_inline)) XMM    rdmm(uint64_t a) { XMM x; memcpy(&x, (const void *)(uintptr_t)a, 8); x.u64[1] = 0; return x; }
 static inline __attribute__((always_inline)) void   wrss(uint64_t a, float  v) { memcpy((void *)(uintptr_t)a, &v, 4); }
 static inline __attribute__((always_inline)) void   wrsd(uint64_t a, double v) { memcpy((void *)(uintptr_t)a, &v, 8); }
 static inline __attribute__((always_inline)) void   wrxm(uint64_t a, XMM    v) { memcpy((void *)(uintptr_t)a, &v, 16); }

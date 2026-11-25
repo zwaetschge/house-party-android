@@ -30,7 +30,7 @@ FLAGS = ['cf', 'zf', 'sf', 'of', 'pf', 'af']
 ALWAYS = {'rsp', 'rip'} | set(FLAGS)
 HELPER_FIELDS = {'do_cpuid': {'rax', 'rbx', 'rcx', 'rdx'}}
 
-FIELD_RE = re.compile(r'\bc->(r[a-z0-9]+|cf|zf|sf|of|pf|af|mxcsr|xmm\[(\d+)\])')
+FIELD_RE = re.compile(r'\bc->(r[a-z0-9]+|cf|zf|sf|of|pf|af|mxcsr|xmm\[(\d+)\]|mm\[(\d+)\])')
 CALL_RE = re.compile(r'\b(L_[0-9A-F]{12})\(c\)|\b(dispatch|dispatch_jmp)\(c,')
 FUNC_RE = re.compile(r'^void (L_[0-9A-F]{12})\(CPU \*c\)\n\{\n(.*?)^\}\n', re.M | re.S)
 
@@ -44,9 +44,12 @@ def transform(m):
         return m.group(0)
     used = set(ALWAYS)
     xmms = set()
+    mms = set()
     for f in FIELD_RE.finditer(body):
         if f.group(2) is not None:
             xmms.add(int(f.group(2)))
+        elif f.group(3) is not None:
+            mms.add(int(f.group(3)))
         else:
             used.add(f.group(1))
     for h, fs in HELPER_FIELDS.items():
@@ -56,14 +59,17 @@ def transform(m):
              [f for f in FLAGS if f in used] + (['mxcsr'] if 'mxcsr' in used else [])
     load = ' '.join('c_shadow.%s = c_->%s;' % (f, f) for f in fields)
     load += ''.join(' c_shadow.xmm[%d] = c_->xmm[%d];' % (i, i) for i in sorted(xmms))
+    load += ''.join(' c_shadow.mm[%d] = c_->mm[%d];' % (i, i) for i in sorted(mms))
     # Store-back variants: a real call or `ret` does not carry flags (Win64 ABI),
     # so flags are written back only where control flows on inside the same
     # original code (tail jumps into split functions, fall-through extents).
     store_full = ' '.join('c_->%s = c_shadow.%s;' % (f, f) for f in fields)
     store_full += ''.join(' c_->xmm[%d] = c_shadow.xmm[%d];' % (i, i) for i in sorted(xmms))
+    store_full += ''.join(' c_->mm[%d] = c_shadow.mm[%d];' % (i, i) for i in sorted(mms))
     nf = [f for f in fields if f not in FLAGS]
     store_call = ' '.join('c_->%s = c_shadow.%s;' % (f, f) for f in nf)
     store_call += ''.join(' c_->xmm[%d] = c_shadow.xmm[%d];' % (i, i) for i in sorted(xmms))
+    store_call += ''.join(' c_->mm[%d] = c_shadow.mm[%d];' % (i, i) for i in sorted(mms))
 
     lines = body.split('\n')
     out_lines = []

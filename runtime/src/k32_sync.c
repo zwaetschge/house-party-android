@@ -696,6 +696,24 @@ static void ReleaseSemaphore_(CPU *c)
     RET(1);
 }
 
+/* Host-side waitable objects (DXVK's frame latency semaphore, Flush1 events): guest handles. */
+uint64_t w64_sem_create(int32_t initial, int32_t max)
+{
+    wobj_t *o = calloc(1, sizeof *o);
+    o->kind = H_SEM; o->count = initial; o->max = max;
+    return w64_handle_new(H_SEM, o);
+}
+void w64_sem_release(uint64_t h)
+{
+    wobj_t *o = wobj(h);
+    if (!o) return;
+    pthread_mutex_lock(&g_wmu);
+    if (o->kind == H_SEM && (!o->max || o->count < o->max)) o->count++;
+    else if (o->kind == H_EVENT) o->signaled = 1;
+    pthread_cond_broadcast(&g_wcv);
+    pthread_mutex_unlock(&g_wmu);
+}
+
 static int w_ready(wobj_t *o, uint64_t me)
 {
     switch (o->kind) {
@@ -739,6 +757,18 @@ uint32_t w64_wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
                 if (w_ready(o[i], me)) { w_take(o[i], me); pthread_mutex_unlock(&g_wmu); return WAIT_OBJECT_0 + (uint32_t)i; }
         }
         if (ms == 0) break;
+        static int waitlog = -1;
+        if (waitlog < 0) waitlog = getenv("W64_WAITLOG") != NULL;
+        if (waitlog && ms == INFINITE_) {           /* debug: report waits that block for long */
+            static __thread int logged;
+            if (timed_wait(&g_wcv, &g_wmu, 5000) == ETIMEDOUT && !logged) {
+                logged = 1;
+                for (int i = 0; i < n; i++)
+                    w64_log("[wait] thread %#llx blocked 5 s on %d/%d: handle %#llx kind %d signaled %d count %d",
+                            (unsigned long long)me, i, n, (unsigned long long)hs[i], o[i]->kind, o[i]->signaled, o[i]->count);
+            }
+            continue;
+        }
         if (timed_wait(&g_wcv, &g_wmu, ms) == ETIMEDOUT) {
             /* re-check once, then time out */
             for (int i = 0; i < n && !all; i++)

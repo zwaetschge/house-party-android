@@ -133,6 +133,9 @@ void w64_host_path(const char *win, char *out, size_t cap);   /* Windows path ->
 enum { H_FREE, H_FILE, H_EVENT, H_MUTEX, H_SEM, H_THREAD, H_FIND, H_MAPPING, H_HEAP, H_MODULE, H_OTHER };
 typedef struct w64_obj w64_obj;
 uint64_t w64_handle_new(int type, void *obj);
+/* native_call.c: calls from guest code into native (DXVK) object methods */
+int w64_native_code(uint64_t va);
+void w64_native_call(CPU *c, uint64_t fn);
 void    *w64_handle_get(uint64_t h, int type);
 int      w64_handle_type(uint64_t h);
 void     w64_handle_close(uint64_t h);

@@ -82,12 +82,14 @@ void w64_fatal(CPU *c, const char *fmt, ...)
 static pthread_mutex_t g_todo_mu = PTHREAD_MUTEX_INITIALIZER;
 void w64_todo(uint64_t va, const char *text)
 {
-    static uint64_t seen[256];
-    static int nseen;
+    static uint64_t seen[8192];
     pthread_mutex_lock(&g_todo_mu);
     int dup = 0;
-    for (int i = 0; i < nseen; i++) if (seen[i] == va) { dup = 1; break; }
-    if (!dup && nseen < 256) seen[nseen++] = va;
+    uint32_t h = (uint32_t)((va * 0x9E3779B97F4A7C15ull) >> 51);
+    for (uint32_t k = 0; k < 8192; k++, h = (h + 1) & 8191) {
+        if (seen[h] == va) { dup = 1; break; }
+        if (!seen[h]) { seen[h] = va; break; }
+    }
     pthread_mutex_unlock(&g_todo_mu);
     if (!dup) w64_log("[todo] %#llx: %s", (unsigned long long)va, text);
     if (getenv("W64_TODO_FATAL")) w64_fatal(w64_cpu(), "untranslated instruction at %#llx", (unsigned long long)va);
@@ -420,6 +422,20 @@ void dispatch(CPU *c, uint64_t target)
             dispatch(c, rd64(slot));
             return;
         }
+    }
+    /* A method of a native object (DXVK's D3D11/DXGI COM objects live in the guest's address
+     * space and the guest calls through their vtables): native_call.c forwards it. */
+    if (w64_native_code(target)) {
+        static uint32_t ncslot = (uint32_t)-1;
+        if (ncslot == (uint32_t)-1) ncslot = w64_import_slot("native", "COM method");
+        t_cur_slot = ncslot;
+        if (t_reg) {
+            int64_t sv = t_reg->slot;
+            if (t_reg->suspend) w64_park();
+            t_reg->slot = (int64_t)ncslot; w64_native_call(c, target); t_reg->slot = sv;
+            if (t_reg->suspend) w64_park();
+        } else w64_native_call(c, target);
+        return;
     }
     if (target == 0) w64_fatal(c, "call to NULL");
     w64_fatal(c, "dispatch to unknown guest address %#llx", (unsigned long long)target);
