@@ -69,3 +69,19 @@
 - Touch: right-half drags are mouse motion (camera), the pad hides while the game shows a cursor, LS/RS.
 - Unity's render thread (no -force-gfx-direct) works but was not faster; the house is bound by the main
   thread (100 % of a core) - next: optimisation of the lifted code.
+
+## 2026-11-25: frame rate in the house (target >= 30 fps on the Odin 3)
+
+- simpleperf (`<profileable shell>`, `simpleperf record --app ch.plum.houseparty --call-graph fp`,
+  symbols from the unstripped build/android/libmain.so, work/tools_tmp/kcallers.py/threadchain.py):
+  the main thread spent 42 % spinning in sched_yield inside Unity's job system
+  (ClothManager.OnEarlyClothUpdate -> JobsUtility.ScheduleParallelForTransform -> fence wait) while one
+  job worker was 100 % busy in UnityPlayer's libvpx 1.3.0 VP8 decoder (hand-written MMX/SSE assembly at
+  0x180001000-0x180016000, lifted to C) decoding the TV video.
+- runtime/src/vp8native.c replaces the VP8 decoder interface (vpx_codec_vp8_dx_algo at 0x181aa6f20:
+  init/destroy/get_si/decode/get_frame/controls - reached through the iface pointers, so dispatch
+  overrides suffice) with native libvpx 1.15 (tools/build_libvpx.sh, NEON, 4 threads). Decoded planes are
+  handed over as they are (identity-mapped memory) in the game's vpx_image_t layout.
+  Intro scene 30 -> ~90 fps.
+- DXVK: host-visible (staging) allocations no longer dedicated - a vkAllocateMemory per upload showed up
+  as ~5 % kgsl ioctls on the main thread.
