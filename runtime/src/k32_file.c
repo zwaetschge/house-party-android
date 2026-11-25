@@ -461,6 +461,9 @@ static void SetFileInformationByHandle_(CPU *c)
 
 /* ------------------------------------------------------------------ mappings */
 typedef struct { int fd; uint64_t size; uint32_t prot; } mapobj_t;
+typedef struct { uintptr_t addr; uint64_t len; } view_t;
+static view_t *g_views; static int g_nview, g_capview;
+static pthread_mutex_t g_view_mu = PTHREAD_MUTEX_INITIALIZER;
 static void CreateFileMappingW_(CPU *c)
 {
     fobj_t *o = fobj(A(0));
@@ -486,9 +489,23 @@ static void MapViewOfFile_(CPU *c)
     int prot = PROT_READ | ((AU(1) & 2) ? PROT_WRITE : 0);
     void *p = m->fd >= 0 ? mmap(NULL, n, prot, (AU(1) & 1) ? MAP_PRIVATE : MAP_SHARED, m->fd, (off_t)off)
                          : mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    RET(p == MAP_FAILED ? 0 : (uintptr_t)p);
+    if (p == MAP_FAILED) RET(0);
+    pthread_mutex_lock(&g_view_mu);
+    if (g_nview == g_capview) { g_capview = g_capview ? g_capview * 2 : 64; g_views = realloc(g_views, sizeof *g_views * (size_t)g_capview); }
+    g_views[g_nview++] = (view_t){ (uintptr_t)p, n };
+    pthread_mutex_unlock(&g_view_mu);
+    RET((uintptr_t)p);
 }
-static void UnmapViewOfFile_(CPU *c) { RET(1); }    /* size unknown; views are few and small */
+/* views are unmapped for real: Unity maps and unmaps asset data while it loads */
+static void UnmapViewOfFile_(CPU *c)
+{
+    uintptr_t a = (uintptr_t)A(0);
+    pthread_mutex_lock(&g_view_mu);
+    for (int i = 0; i < g_nview; i++)
+        if (g_views[i].addr == a) { munmap((void *)a, g_views[i].len); g_views[i] = g_views[--g_nview]; break; }
+    pthread_mutex_unlock(&g_view_mu);
+    RET(1);
+}
 static void FlushViewOfFile_(CPU *c) { RET(1); }
 
 /* ------------------------------------------------------------------ attributes, dirs */

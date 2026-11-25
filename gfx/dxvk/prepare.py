@@ -273,6 +273,26 @@ replace(MC, "    type->heap->stats.memoryAllocated -= memory.memSize;\n    m_dev
         "    type->heap->stats.memoryAllocated -= memory.memSize;\n    m_device->adapter()->notifyHeapMemoryFree(type->heapId, memory.memSize);\n"
         "    hpMemLog(\"free\", type->memTypeId, memory.memSize, false, type->heap->stats.memoryAllocated);\n")
 
+# ---- smaller memory chunks ----------------------------------------------------------------------
+# 128 MB chunks per memory type (and per priority) cost hundreds of MB on a phone where GPU memory
+# is system memory: a D3D11 device that Unity only creates to probe the GPU held 768 MB. Chunks
+# are 32 MB now (HP_DXVK_CHUNK_MB overrides); bigger allocations get their own device memory.
+replace(MC, "#include \"dxvk_device.h\"\n", "#include <cstdlib>\n\n#include \"dxvk_device.h\"\n", 1)
+replace(MC, "    // Default to a chunk size of 128 MiB\n    VkDeviceSize chunkSize = 128 << 20;\n",
+        "    // hp: 32 MiB chunks (HP_DXVK_CHUNK_MB)\n    VkDeviceSize chunkSize = 32 << 20;\n"
+        "    std::string hpChunk = env::getEnvVar(\"HP_DXVK_CHUNK_MB\");\n"
+        "    if (!hpChunk.empty() && std::atoi(hpChunk.c_str()) > 0)\n"
+        "      chunkSize = VkDeviceSize(std::atoi(hpChunk.c_str())) << 20;\n")
+replace(MC, "  DxvkMemoryAllocator::~DxvkMemoryAllocator() {\n    \n  }",
+        "  DxvkMemoryAllocator::~DxvkMemoryAllocator() {\n"
+        "    if (!env::getEnvVar(\"HP_MEMLOG\").empty())\n"
+        "      Logger::warn(\"hp mem allocator destroyed\");\n  }")
+
+# Resources of a quarter chunk and more get their own device memory: freed render targets and
+# shadow maps would otherwise leave holes in the chunks that smaller allocations rarely fill.
+replace(MC, "    if (size >= type->chunkSize || dedAllocInfo) {\n      DxvkDeviceMemory devMem = this->tryAllocDeviceMemory(",
+        "    if (size >= type->chunkSize / 4 || dedAllocInfo) {\n      DxvkDeviceMemory devMem = this->tryAllocDeviceMemory(")
+
 CH = "src/d3d11/d3d11_context_imm.h"
 replace(CH, '#ifndef DXVK_NATIVE\n#include "../util/sync/sync_signal.h"\n#endif', '#include "../util/sync/sync_signal.h"')
 replace(CH, '#ifndef DXVK_NATIVE\n    Rc<sync::CallbackFence> m_eventSignal;\n#endif', '    Rc<sync::CallbackFence> m_eventSignal;')

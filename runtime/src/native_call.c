@@ -147,6 +147,15 @@ static void D3D11CreateDevice_(CPU *c)
     /* (pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
      *  ppDevice, pFeatureLevel, ppImmediateContext) */
     int32_t hr = hp_d3d11_create_device(AP(0), AU(1), AU(3), AP(4), AU(5), AU(6), (void **)AP(7), AP(8), (void **)AP(9));
+    /* who creates devices (Unity creates more than one): the first module return addresses */
+    char who[256]; int n = 0, k = 0;
+    who[0] = 0;
+    for (uint64_t p = c->rsp; k < 8 && p < c->rsp + 0x4000; p += 8) {
+        uint64_t v = rd64(p);
+        w64_module_t *m = w64_module_by_va(v);
+        if (m && v > m->base + 0x1000) { n += snprintf(who + n, sizeof who - (size_t)n, " %#llx", (unsigned long long)v); k++; }
+    }
+    w64_log("[d3d11] device created from%s", who);
     RET((uint32_t)hr);
 }
 static void D3D11CreateDeviceAndSwapChain_(CPU *c) { w64_log("[d3d11] D3D11CreateDeviceAndSwapChain not supported"); RET(0x80004001u); }

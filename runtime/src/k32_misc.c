@@ -10,6 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wctype.h>
+#include <sys/uio.h>
 
 int es3_eh_throw(CPU *c, uint64_t ret_pc, uint64_t obj, uint64_t throw_info);
 void *w64_local_alloc(size_t n);
@@ -22,7 +23,8 @@ static const char *g_hostmods[] = {
     "winmm.dll", "imm32.dll", "version.dll", "kernelbase.dll", "oleaut32.dll", "setupapi.dll", "dwmapi.dll",
     "shcore.dll", "shlwapi.dll", "ws2_32.dll", "iphlpapi.dll", "dbghelp.dll", "winhttp.dll", "bcrypt.dll",
     "crypt32.dll", "hid.dll", "d3d11.dll", "dxgi.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll",
-    "combase.dll", "api-ms-win-core-winrt-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-0.dll", NULL
+    "combase.dll", "api-ms-win-core-winrt-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-0.dll",
+    "vuplexwebviewwindows.dll", NULL
 };
 #define MOD_BASE 0x00007FF700000000ull
 #define MOD_STRIDE 0x100000ull
@@ -609,6 +611,35 @@ static void FormatMessageW_(CPU *c) { format_message(c, 1); }
 static void FormatMessageA_(CPU *c) { format_message(c, 0); }
 
 /* ------------------------------------------------------------------ exceptions */
+/* What the game throws (IL2CPP raises every C# exception as a C++ throw of an
+ * Il2CppExceptionWrapper whose first field is the managed exception): the first 25 throws and
+ * then every 500th go to the log with class name and message. Reads are checked
+ * (process_vm_readv), a C++ exception of another kind just shows no name. */
+static int safe_rd(uint64_t a, void *out, size_t n)
+{
+    if (a < 0x10000) return 0;
+    struct iovec l = { out, n }, r = { (void *)(uintptr_t)a, n };
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+static void exc_log(uint64_t obj, uint64_t ret)
+{
+    static unsigned long n;
+    unsigned long k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k > 25 && k % 500) return;
+    uint64_t ex = 0, klass = 0, np = 0, nsp = 0, msg = 0;
+    char name[96] = "?", ns[96] = "", m[160] = "";
+    if (safe_rd(obj, &ex, 8) && safe_rd(ex, &klass, 8) && safe_rd(klass + 0x10, &np, 8) && safe_rd(klass + 0x18, &nsp, 8)) {
+        if (!safe_rd(np, name, sizeof name - 1)) snprintf(name, sizeof name, "?");
+        if (!safe_rd(nsp, ns, sizeof ns - 1)) ns[0] = 0;
+        name[sizeof name - 1] = 0; ns[sizeof ns - 1] = 0;
+        int32_t len = 0;
+        if (safe_rd(ex + 0x18, &msg, 8) && msg && safe_rd(msg + 0x10, &len, 4) && len > 0) {
+            uint16_t w[150]; int l = len < 150 ? len : 150;
+            if (safe_rd(msg + 0x14, w, (size_t)l * 2)) { for (int i = 0; i < l; i++) m[i] = w[i] < 128 ? (char)w[i] : '?'; m[l < 159 ? l : 159] = 0; }
+        }
+    }
+    w64_log("[exc] throw #%lu %s%s%s from %#llx: %s", k, ns, ns[0] ? "." : "", name, (unsigned long long)ret, m);
+}
 static void RaiseException_(CPU *c)
 {
     uint32_t code = AU(0), nargs = AU(2);
@@ -616,6 +647,7 @@ static void RaiseException_(CPU *c)
     uint64_t ret = rd64(c->rsp);
     if (code == 0xE06D7363u && nargs >= 3) {
         uint64_t obj = rd64(args + 8), ti = rd64(args + 16);
+        exc_log(obj, ret);
         c->rsp += 8;                              /* consume the return address like a ret */
         if (es3_eh_throw(c, ret, obj, ti)) return; /* never returns when caught */
         c->rsp -= 8;

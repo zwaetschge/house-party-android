@@ -205,9 +205,10 @@ static void alloclog(CPU *c, const char *fn, size_t n)
     uint64_t ra[4] = { 0 };
     int k = 0;
     uint64_t top = w64_teb ? rd64((uint64_t)(uintptr_t)w64_teb + TEB_STACK_BASE) : 0;
-    for (uint64_t p = c->rsp; k < 4 && p < c->rsp + 0x400 && p + 8 <= top; p += 8) {
+    for (uint64_t p = c->rsp; k < 4 && p < c->rsp + 0x2000 && p + 8 <= top; p += 8) {
         uint64_t v = rd64(p);
-        if (v > 0x140001000ull && v < 0x140E3F000ull) ra[k++] = v;
+        w64_module_t *m = w64_module_by_va(v);
+        if (m && v > m->base + 0x1000) ra[k++] = v;
     }
     w64_log("[alloc] %s %zu MB (total big %llu MB) from %llx %llx %llx %llx", fn, n >> 20, (unsigned long long)(g_big_total >> 20),
             (unsigned long long)ra[0], (unsigned long long)ra[1], (unsigned long long)ra[2], (unsigned long long)ra[3]);
@@ -220,7 +221,8 @@ static uint64_t guest_caller(CPU *c)
     uint64_t top = stack_top();
     for (uint64_t p = c->rsp; p < c->rsp + 0x300 && p + 8 <= top; p += 8) {
         uint64_t v = rd64(p);
-        if (v > 0x140001000ull && v < 0x140E3F000ull && !(v >= 0x140D3E000ull && v < 0x140D70000ull)) return v;   /* skip CRT malloc/new */
+        w64_module_t *m = w64_module_by_va(v);
+        if (m && v > m->base + 0x1000) return v;
         if (++k > 96) break;
     }
     return rd64(c->rsp);
@@ -293,6 +295,8 @@ static void VirtualAlloc_(CPU *c)
         }
     }
     if (p == MAP_FAILED) { w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
+    if (g_alloclog && g_alloclog != (size_t)-1 && size >= g_alloclog)
+        w64_log("[alloc]   -> %p..%p type %#x", p, (void *)((uint8_t *)p + size), type);
     vreg_t *r = malloc(sizeof *r);
     r->base = (uint64_t)(uintptr_t)p; r->size = size;
     w64_vmem_live += size;

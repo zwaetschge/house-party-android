@@ -15,6 +15,7 @@
 
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -34,7 +35,7 @@ extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID, void**);
 
 namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_DESC_FIRST = 16,
-       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D };
+       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
 // vtable index of a virtual method from its pointer-to-member (Itanium C++ ABI; AArch64 uses the
@@ -210,21 +211,130 @@ static void dump_rt(ID3D11DeviceContext* c) {
     tex->Release();
 }
 
+// ---- HP_RESLOG: live D3D11 resource memory by kind ---------------------------------------------
+// Every created buffer/texture gets a private-data object whose last Release (when DXVK destroys
+// the resource) takes its estimated size off again; hp_reslog_report() logs the totals.
+enum { RK_TEX, RK_CUBE, RK_RT, RK_DEPTH, RK_UAVTEX, RK_TEX3D, RK_STAGING, RK_DYNAMIC, RK_VB, RK_IB, RK_CB, RK_SBUF, RK_BUF, RK_N };
+static const char* const rk_name[RK_N] = { "tex", "cube", "rt", "depth", "uav-tex", "tex3d", "staging", "dynamic", "vb", "ib", "cb", "sbuf", "buf" };
+static std::atomic<int64_t> g_rk_bytes[RK_N], g_rk_count[RK_N], g_rk_peak;
+static const GUID HP_RES_GUID = { 0x5e7d0001, 0x48b2, 0x4c1e, { 0x9a, 0x51, 0x68, 0x70, 0x2d, 0x72, 0x65, 0x73 } };
+struct ResTrack final : public IUnknown {
+    std::atomic<ULONG> ref{ 1 }; int kind = 0; int64_t bytes = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** p) override { if (p) *p = nullptr; return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref;
+        if (!r) { g_rk_bytes[kind] -= bytes; g_rk_count[kind]--; delete this; }
+        return r;
+    }
+};
+static uint32_t fmt_bits(DXGI_FORMAT f, bool* bc) {
+    *bc = false;
+    switch (f) {
+    case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM: *bc = true; return 4;
+    case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB: *bc = true; return 8;
+    default: break;
+    }
+    if (f >= DXGI_FORMAT_R32G32B32A32_TYPELESS && f <= DXGI_FORMAT_R32G32B32A32_SINT) return 128;
+    if (f >= DXGI_FORMAT_R32G32B32_TYPELESS && f <= DXGI_FORMAT_R32G32B32_SINT) return 96;
+    if (f >= DXGI_FORMAT_R16G16B16A16_TYPELESS && f <= DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) return 64;
+    if (f >= DXGI_FORMAT_R10G10B10A2_TYPELESS && f <= DXGI_FORMAT_X24_TYPELESS_G8_UINT) return 32;
+    if (f >= DXGI_FORMAT_R8G8_TYPELESS && f <= DXGI_FORMAT_R16_SINT) return 16;
+    if (f >= DXGI_FORMAT_R8_TYPELESS && f <= DXGI_FORMAT_A8_UNORM) return 8;
+    if (f >= DXGI_FORMAT_B5G6R5_UNORM && f <= DXGI_FORMAT_B5G5R5A1_UNORM) return 16;
+    return 32;
+}
+static int64_t tex_bytes(uint32_t w, uint32_t h, uint32_t d, uint32_t mips, uint32_t arr, DXGI_FORMAT f) {
+    bool bc; uint32_t bits = fmt_bits(f, &bc);
+    if (!mips) { uint32_t m = std::max(w, std::max(h, d)); mips = 1; while (m > 1) { m >>= 1; mips++; } }
+    int64_t t = 0;
+    for (uint32_t i = 0; i < mips; i++) {
+        uint64_t mw = std::max(1u, w >> i), mh = std::max(1u, h >> i), md = std::max(1u, d >> i);
+        t += bc ? (int64_t)((mw + 3) / 4 * ((mh + 3) / 4) * bits * 2 * md) : (int64_t)(mw * mh * md * bits / 8);
+    }
+    return t * arr;
+}
+extern "C" void hp_reslog_report(void) {
+    char line[1024]; int o = 0; int64_t tot = 0;
+    for (int k = 0; k < RK_N; k++) {
+        int64_t b = g_rk_bytes[k];
+        tot += b;
+        if (g_rk_count[k]) o += std::snprintf(line + o, sizeof line - o, " %s %lld MB/%lld", rk_name[k], (long long)(b >> 20), (long long)g_rk_count[k].load());
+    }
+    if (tot > g_rk_peak) g_rk_peak = tot;
+    w64_log("[res] live %lld MB (peak %lld):%s", (long long)(tot >> 20), (long long)(g_rk_peak >> 20), line);
+}
+static void res_track(uint64_t out, int kind, int64_t bytes) {
+    auto* r = out ? *reinterpret_cast<ID3D11Resource**>(out) : nullptr;
+    if (!r) return;
+    g_rk_bytes[kind] += bytes; g_rk_count[kind]++;
+    auto* t = new ResTrack; t->kind = kind; t->bytes = bytes;
+    r->SetPrivateDataInterface(HP_RES_GUID, t);
+    t->Release();
+    static std::atomic<unsigned> n{ 0 };
+    if (++n % 2000 == 0 || bytes >= (32 << 20)) {
+        if (bytes >= (32 << 20)) w64_log("[res] big %s %lld MB", rk_name[kind], (long long)(bytes >> 20));
+        hp_reslog_report();
+    }
+}
+static int tex_kind(UINT usage, UINT bind, UINT misc, bool is3d) {
+    if (usage == D3D11_USAGE_STAGING) return RK_STAGING;
+    if (bind & D3D11_BIND_DEPTH_STENCIL) return RK_DEPTH;
+    if (bind & D3D11_BIND_RENDER_TARGET) return RK_RT;
+    if (bind & D3D11_BIND_UNORDERED_ACCESS) return RK_UAVTEX;
+    if (is3d) return RK_TEX3D;
+    if (misc & D3D11_RESOURCE_MISC_TEXTURECUBE) return RK_CUBE;
+    if (usage == D3D11_USAGE_DYNAMIC) return RK_DYNAMIC;
+    return RK_TEX;
+}
+
 using NFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
     auto call = [&]() { return reinterpret_cast<NFn>(fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); };
     auto* c = reinterpret_cast<ID3D11DeviceContext*>(a[0]);
     switch (kind) {
-    case NK_TEX2D: {            // (this, desc*, initial data*, out**): HP_TEXLOG - sizes of what the game creates
+    case NK_TEX2D: {            // (this, desc*, initial data*, out**): HP_TEXLOG / HP_RESLOG
         auto* d = reinterpret_cast<const D3D11_TEXTURE2D_DESC*>(a[1]);
         static unsigned long n, bytes;
-        if (d && d->Width * d->Height >= 512 * 512) {
+        if (d && d->Width * d->Height >= 512 * 512 && getenv("HP_TEXLOG")) {
             n++; bytes += (unsigned long)d->Width * d->Height * d->ArraySize / 1024;
             if (n <= 60 || n % 100 == 0)
                 w64_log("[tex] #%lu %ux%u mips %u arr %u fmt %u bind %#x  (sum ~%lu MB of px)", n, d->Width, d->Height, d->MipLevels,
                         d->ArraySize, unsigned(d->Format), d->BindFlags, bytes / 1024);
         }
-        return call();
+        uint64_t r = call();
+        if (uint32_t(r) == 0 && d)
+            res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, false),
+                      tex_bytes(d->Width, d->Height, 1, d->MipLevels, d->ArraySize, d->Format) * std::max(1u, d->SampleDesc.Count));
+        return r;
+    }
+    case NK_TEX1D: {
+        auto* d = reinterpret_cast<const D3D11_TEXTURE1D_DESC*>(a[1]);
+        uint64_t r = call();
+        if (uint32_t(r) == 0 && d) res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, false), tex_bytes(d->Width, 1, 1, d->MipLevels, d->ArraySize, d->Format));
+        return r;
+    }
+    case NK_TEX3D: {
+        auto* d = reinterpret_cast<const D3D11_TEXTURE3D_DESC*>(a[1]);
+        uint64_t r = call();
+        if (uint32_t(r) == 0 && d) res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, true), tex_bytes(d->Width, d->Height, d->Depth, d->MipLevels, 1, d->Format));
+        return r;
+    }
+    case NK_BUF: {
+        auto* d = reinterpret_cast<const D3D11_BUFFER_DESC*>(a[1]);
+        uint64_t r = call();
+        if (uint32_t(r) == 0 && d) {
+            int k = d->Usage == D3D11_USAGE_STAGING ? RK_STAGING : (d->BindFlags & D3D11_BIND_VERTEX_BUFFER) ? RK_VB
+                  : (d->BindFlags & D3D11_BIND_INDEX_BUFFER) ? RK_IB : (d->BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? RK_CB
+                  : (d->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) || (d->BindFlags & D3D11_BIND_UNORDERED_ACCESS) ? RK_SBUF : RK_BUF;
+            res_track(a[3], k, d->ByteWidth);
+        }
+        return r;
     }
     case NK_TR_MAP: {           // (this, res, sub, type, flags, D3D11_MAPPED_SUBRESOURCE*)
         uint64_t r = call();
@@ -301,9 +411,12 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     }
     int k;
     if ((k = probe<ID3D11DeviceContext>(self, fn, ctx, 3))) return k;
-    if (getenv("HP_TEXLOG")) {
-        static const Slot dev[] = { { vidx(&ID3D11Device::CreateTexture2D), NK_TEX2D } };
-        if ((k = probe<ID3D11Device>(self, fn, dev, 1))) return k;
+    if (getenv("HP_TEXLOG") || getenv("HP_RESLOG")) {
+        static const Slot dev[] = {
+            { vidx(&ID3D11Device::CreateTexture2D), NK_TEX2D }, { vidx(&ID3D11Device::CreateTexture1D), NK_TEX1D },
+            { vidx(&ID3D11Device::CreateTexture3D), NK_TEX3D }, { vidx(&ID3D11Device::CreateBuffer), NK_BUF },
+        };
+        if ((k = probe<ID3D11Device>(self, fn, dev, 4))) return k;
     }
     if (trace_on()) {
         static const Slot tr[] = {
