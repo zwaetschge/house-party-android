@@ -119,3 +119,7 @@
     to 81–421 MB (~4.08 GB in `/memfd:w64heap`), menu 25–49.8 fps, intro 8.2–9.3 fps, but Unity's total house
     working set (~4.1 GB heap + ~1.5 GB GPU) still exceeds 7.4 GB usable RAM and triggers `lmkd` during house
     load; 12+ GB RAM remains required for stable gameplay in the house.
+  - Verified on Odin 3 (24 GB, 0.1.4): low-RAM mode stays inactive (`1280×720`, kitchen/living room 39–43.6 fps);
+    in-house **Save & Load** verified end-to-end (saved `11_25_2026-0440_0h 2m 13s.save` [988 KB] under
+    `AppData/LocalLow/Eek/House Party/Saves/`, cold force-stop & relaunch, loaded via `LOAD GAME` back to exact
+    backyard firepit position at **46.5 fps**).
