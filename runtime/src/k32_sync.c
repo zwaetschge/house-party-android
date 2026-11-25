@@ -951,31 +951,57 @@ static void FlushProcessWriteBuffers_(CPU *c) { __atomic_thread_fence(__ATOMIC_S
 static void GetCurrentPackageId_(CPU *c) { RET(15700); }            /* APPMODEL_ERROR_NO_PACKAGE */
 static void CreateSymbolicLinkW_(CPU *c) { w64_set_last_error(1314); RET(0); }
 
-/* ---- WaitOnAddress / WakeByAddress* (MSVC STL atomic waits): one process-wide condition */
+/* ---- WaitOnAddress / WakeByAddress* ----
+ * Unity's baselib futex (job system workers, semaphores) and the MSVC STL atomic waits. 4- and
+ * 8-byte waits are Linux futexes on the (identity-mapped) address itself - an 8-byte wait sleeps
+ * on its low word; every value change is followed by a wake on the same address, so a change of
+ * the high word alone still wakes it. Other sizes share one condition variable. One condition
+ * for everything woke all ~20 job workers for every single wake (sys time, latency). */
+#include <linux/futex.h>
 static pthread_mutex_t g_woa_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_woa_cv = PTHREAD_COND_INITIALIZER;
+static int g_woa_slow_waiters;
+static long futex_op(void *addr, int op, uint32_t val, const struct timespec *ts)
+{
+    return syscall(SYS_futex, addr, op | FUTEX_PRIVATE_FLAG, val, ts, NULL, 0);
+}
 static void WaitOnAddress_(CPU *c)
 {
     const void *addr = AP(0), *cmp = AP(1);
     size_t n = (size_t)A(2);
     uint32_t ms = AU(3);
     if (n > 8) n = 8;
+    if ((n == 4 || n == 8) && !((uintptr_t)addr & (n - 1))) {
+        if (memcmp(addr, cmp, n)) RET(1);
+        uint32_t expect; memcpy(&expect, cmp, 4);
+        struct timespec ts, *tp = NULL;
+        if (ms != 0xFFFFFFFFu) { ts.tv_sec = ms / 1000; ts.tv_nsec = (long)(ms % 1000) * 1000000; tp = &ts; }
+        long r = futex_op((void *)addr, FUTEX_WAIT, expect, tp);
+        if (r < 0 && errno == ETIMEDOUT) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
+        RET(1);                                   /* woken, value changed (EAGAIN) or signal */
+    }
     pthread_mutex_lock(&g_woa_mu);
     if (memcmp(addr, cmp, n)) { pthread_mutex_unlock(&g_woa_mu); RET(1); }
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     uint64_t add = ms == 0xFFFFFFFFu ? 50ull * 1000000 : (uint64_t)ms * 1000000;   /* re-check at least every 50 ms */
     ts.tv_sec += (time_t)(add / 1000000000); ts.tv_nsec += (long)(add % 1000000000);
     if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    g_woa_slow_waiters++;
     int r = pthread_cond_timedwait(&g_woa_cv, &g_woa_mu, &ts);
+    g_woa_slow_waiters--;
     pthread_mutex_unlock(&g_woa_mu);
     if (r && ms != 0xFFFFFFFFu) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
     RET(1);
 }
-static void WakeByAddress_(CPU *c)
+static void wake_by_address(const void *addr, int all)
 {
-    pthread_mutex_lock(&g_woa_mu); pthread_cond_broadcast(&g_woa_cv); pthread_mutex_unlock(&g_woa_mu);
-    RETV();
+    if (!((uintptr_t)addr & 3)) futex_op((void *)addr, FUTEX_WAKE, all ? 0x7FFFFFFF : 1, NULL);
+    if (__atomic_load_n(&g_woa_slow_waiters, __ATOMIC_RELAXED)) {
+        pthread_mutex_lock(&g_woa_mu); pthread_cond_broadcast(&g_woa_cv); pthread_mutex_unlock(&g_woa_mu);
+    }
 }
+static void WakeByAddressSingle_(CPU *c) { wake_by_address(AP(0), 0); RETV(); }
+static void WakeByAddressAll_(CPU *c) { wake_by_address(AP(0), 1); RETV(); }
 
 /* ---- SuspendThread / ResumeThread / GetThreadContext (core.c parks threads at import calls) ---- */
 int w64_thread_suspend(uint64_t tid);
@@ -1455,8 +1481,8 @@ static const w64_export_t k32_sync_exports[] = {
     { "KERNEL32.dll", "GetCurrentPackageId", GetCurrentPackageId_ },
     { "KERNEL32.dll", "CreateSymbolicLinkW", CreateSymbolicLinkW_ },
     { "KERNEL32.dll", "WaitOnAddress", WaitOnAddress_ },
-    { "KERNEL32.dll", "WakeByAddressSingle", WakeByAddress_ },
-    { "KERNEL32.dll", "WakeByAddressAll", WakeByAddress_ },
+    { "KERNEL32.dll", "WakeByAddressSingle", WakeByAddressSingle_ },
+    { "KERNEL32.dll", "WakeByAddressAll", WakeByAddressAll_ },
     { "KERNEL32.dll", "ResumeThread", ResumeThread_ },
     { "KERNEL32.dll", "GetThreadContext", GetThreadContext_ },
     { "KERNEL32.dll", "GetThreadId", GetThreadId_ },
