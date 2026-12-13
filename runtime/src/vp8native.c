@@ -129,10 +129,18 @@ static void vpxn_ctrl_query(CPU *c) { uint64_t ap = A(2), p = ap ? rd64(ap) : 0;
 static void vpxn_ctrl_ok(CPU *c) { RET(VPX_CODEC_OK); }
 static void vpxn_ctrl_no(CPU *c) { RET(VPX_CODEC_INCAPABLE); }
 
-__attribute__((constructor(103))) static void vp8native_init(void)
+void hp_vp8_register_if_match(void)
 {
     const char *e = getenv("W64_VPX_LIFTED");
     if (e && *e == '1') return;
+    w64_module_t *up = w64_module_find("UnityPlayer");
+    if (!up || up->base != 0x180000000ull || up->size != 0x01e65000ull) return;
+    uint32_t pe = rd32(up->base + 0x3c);
+    uint32_t ts = rd32(up->base + pe + 8);
+    if (ts != 0x68d678afu) {
+        w64_log("[vpx] UnityPlayer build timestamp %#x != 0x68d678af; skipping native VP8 override", ts);
+        return;
+    }
     w64_add_override(VA_INIT, vpxn_init, "vp8 init (native libvpx)");
     w64_add_override(VA_DESTROY, vpxn_destroy, "vp8 destroy");
     w64_add_override(VA_GET_SI, vpxn_get_si, "vp8 get_si");

@@ -588,6 +588,14 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             sc2->Release();
         }
     }
+    if (hr == S_OK && !(flags & DXGI_PRESENT_TEST)) {
+        static bool boot_ok_marked = false;
+        if (!boot_ok_marked) {
+            boot_ok_marked = true;
+            extern void hp_vk_mark_boot_ok(void) __attribute__((weak));
+            if (hp_vk_mark_boot_ok) hp_vk_mark_boot_ok();
+        }
+    }
     if (n == 1 || n == 100 || n == 1000) w64_log("[dxgi] %lu presents", n);
     static struct timespec t0;
     if (n % 300 == 1) {

@@ -1,6 +1,7 @@
 package ch.plum.houseparty;
 
 import android.content.ContentResolver;
+import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.StatFs;
@@ -24,17 +25,13 @@ import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
 
 /**
- * Copies the player's own House Party installation (GOG folder) into the app's storage.
- *
- * The APK carries no game data. The recompiled code was built from one build of the game's
- * modules (SHA-256 below); they and HouseParty_Data (assets, IL2CPP metadata, the DLC bundles in
- * StreamingAssets) come from the player's copy, picked as a folder with the Storage Access
- * Framework. Files already present with the same size are kept, so an interrupted import
- * continues where it stopped. Parts the port does not use (the Chromium web view, the crash
- * handler, NVIDIA DLSS, GOG installer leftovers) are skipped.
+ * Imports the player's own House Party PC installation (SAF folder or ZIP/ZIP64 pack)
+ * into app storage. Already-present files with matching size are kept so interrupted imports
+ * resume cleanly. Unused Windows-only components (Chromium WebView, DLSS, crash handler,
+ * GOG installer leftovers) are skipped.
  */
 final class GameImporter {
-    /** The modules the port was recompiled from: relative path, SHA-256. */
+    /** Reference GOG 1.5.2.14040 hashes checked only in Self-Build AOT mode (!BuildConfig.LAZY_JIT). */
     static final String[][] MODULES = {
         { "GameAssembly.dll", "426135eb714ed1a83badf787df79cae7fa381e694164186701ca1cc6693a3aac" },
         { "UnityPlayer.dll", "43fb0aea1b80c74963dae88ec7fc1c3c1993d893ce94d12972000fcc9b653ad1" },
@@ -48,6 +45,7 @@ final class GameImporter {
         Result(boolean ok, String message) { this.ok = ok; this.message = message; }
     }
 
+    private final Context ctx;
     private final ContentResolver cr;
     private final File dest;
     private final Progress progress;
@@ -55,10 +53,15 @@ final class GameImporter {
     private long done, total, t0, lastUi;
     private final byte[] buf = new byte[1 << 20];
 
-    GameImporter(ContentResolver cr, File dest, Progress progress) { this.cr = cr; this.dest = dest; this.progress = progress; }
+    GameImporter(Context ctx, File dest, Progress progress) {
+        this.ctx = ctx;
+        this.cr = ctx.getContentResolver();
+        this.dest = dest;
+        this.progress = progress;
+    }
+
     void cancel() { cancelled = true; }
 
-    /** Not needed on Android (relative path, lower case). */
     static boolean skipped(String rel) {
         String l = rel.toLowerCase(Locale.ROOT);
         return l.startsWith("houseparty_data/plugins/x86_64/vuplexwebviewchromium/") || l.startsWith("__redist/")
@@ -68,7 +71,9 @@ final class GameImporter {
     }
 
     static boolean installed(File dir) {
-        return new File(dir, "HouseParty.exe").isFile() && new File(dir, "UnityPlayer.dll").isFile()
+        return dir != null
+            && new File(dir, "HouseParty.exe").isFile()
+            && new File(dir, "UnityPlayer.dll").isFile()
             && new File(dir, "GameAssembly.dll").isFile()
             && new File(dir, "HouseParty_Data/globalgamemanagers").isFile()
             && new File(dir, "HouseParty_Data/il2cpp_data/Metadata/global-metadata.dat").isFile();
@@ -98,7 +103,6 @@ final class GameImporter {
                 DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE }, null, null, null);
     }
 
-    /** The game folder: the picked one if it holds HouseParty.exe, else a sub folder that does. */
     private String findRoot(Uri tree, String docId, int depth) {
         List<String> dirs = new ArrayList<>();
         try (Cursor c = children(tree, docId)) {
@@ -134,11 +138,9 @@ final class GameImporter {
     Result importTree(Uri tree) {
         try {
             String root = findRoot(tree, DocumentsContract.getTreeDocumentId(tree), 0);
-            if (root == null)
-                return new Result(false, "In diesem Ordner fehlt HouseParty.exe. Wähle den House-Party-Ordner deiner GOG-Installation.");
+            if (root == null) return new Result(false, ctx.getString(R.string.imp_missing_exe));
             List<Doc> files = new ArrayList<>();
             list(tree, root, "", files);
-            // modules first: a different game version stops before gigabytes are copied
             files.sort((a, b) -> Integer.compare(order(a.rel), order(b.rel)));
             total = 0;
             long need = 0;
@@ -147,36 +149,37 @@ final class GameImporter {
                 File f = new File(dest, d.rel);
                 if (!(f.isFile() && f.length() == d.size)) need += d.size;
             }
-            if (need > freeBytes(dest) - (500L << 20))
-                return new Result(false, String.format(Locale.ROOT, "Zu wenig freier Speicher: %.1f GB nötig, %.1f GB frei.", need / 1e9, freeBytes(dest) / 1e9));
+            long avail = freeBytes(dest);
+            if (need > avail - (500L << 20)) {
+                return new Result(false, ctx.getString(R.string.imp_low_space, need / 1e9, avail / 1e9));
+            }
             t0 = System.nanoTime(); done = 0;
             for (Doc d : files) {
-                if (cancelled) return new Result(false, "Import abgebrochen.");
+                if (cancelled) return new Result(false, ctx.getString(R.string.imp_cancelled));
                 File out = new File(dest, d.rel);
                 if (out.isFile() && out.length() == d.size) { done += d.size; tick(d.rel); }
                 else try (InputStream in = cr.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, d.id))) {
                     copy(in, out, d.rel);
                 }
-                String want = moduleHash(d.rel);
-                if (want != null) {
-                    String h = sha256(out);
-                    if (!h.equals(want)) {
-                        out.delete();
-                        return new Result(false, d.rel + " stammt aus einer anderen Spielversion (SHA-256 " + h.substring(0, 12)
-                                + "…). Der Port wurde aus House Party 1.5.2.14040 (GOG) übersetzt.");
+                if (!BuildConfig.LAZY_JIT) {
+                    String want = moduleHash(d.rel);
+                    if (want != null) {
+                        String h = sha256(out);
+                        if (!h.equals(want)) {
+                            out.delete();
+                            return new Result(false, ctx.getString(R.string.imp_wrong_version, d.rel, h.substring(0, 12)));
+                        }
                     }
                 }
             }
-            return new Result(true, String.format(Locale.ROOT, "Import fertig: %d Dateien, %.2f GB.", files.size(), total / 1e9));
+            return new Result(true, ctx.getString(R.string.imp_done, files.size(), total / 1e9));
         } catch (Exception e) {
-            return new Result(false, "Import fehlgeschlagen: " + e.getMessage());
+            return new Result(false, ctx.getString(R.string.imp_failed, String.valueOf(e.getMessage())));
         }
     }
 
-    /** Where the Plum Hub client puts the data pack when it may not write to the OBB folder. */
     static final File HUB_FALLBACK = new File("/sdcard/recomp");
 
-    /** A Plum Hub data pack (ZIP of the game folder) in one of dirs that this app can read, or null. */
     static File findPack(File... dirs) {
         for (File dir : dirs) {
             File[] fs = dir == null ? null : dir.listFiles();
@@ -195,19 +198,17 @@ final class GameImporter {
         long compSize, size, localOff;
     }
 
-    private static void readFully(FileChannel ch, long pos, ByteBuffer dst) throws IOException {
+    private void readFully(FileChannel ch, long pos, ByteBuffer dst) throws IOException {
         while (dst.hasRemaining()) {
             int n = ch.read(dst, pos);
-            if (n < 0) throw new IOException("unerwartetes Dateiende im ZIP");
+            if (n < 0) throw new IOException(ctx.getString(R.string.imp_zip_eof));
             pos += n;
         }
     }
 
-    /** Minimal ZIP/ZIP64 central-directory reader over any seekable FileChannel (works directly on
-     *  an open SAF ParcelFileDescriptor without re-opening /proc/self/fd under scoped storage). */
-    private static List<ZEntry> readZipCentralDir(FileChannel ch) throws IOException {
+    private List<ZEntry> readZipCentralDir(FileChannel ch) throws IOException {
         long fileSize = ch.size();
-        if (fileSize < 22) throw new IOException("Datei zu klein für ZIP");
+        if (fileSize < 22) throw new IOException(ctx.getString(R.string.imp_zip_too_small));
         int tailLen = (int) Math.min(fileSize, 65557L);
         long tailOff = fileSize - tailLen;
         ByteBuffer tail = ByteBuffer.allocate(tailLen).order(ByteOrder.LITTLE_ENDIAN);
@@ -216,7 +217,7 @@ final class GameImporter {
         for (int i = tailLen - 22; i >= 0; i--) {
             if (tail.getInt(i) == 0x06054b50) { eocd = i; break; }
         }
-        if (eocd < 0) throw new IOException("Kein ZIP-Inhaltsverzeichnis gefunden");
+        if (eocd < 0) throw new IOException(ctx.getString(R.string.imp_zip_no_cd));
         long cdEntries = tail.getShort(eocd + 10) & 0xFFFFL;
         long cdSize = tail.getInt(eocd + 12) & 0xFFFFFFFFL;
         long cdOff = tail.getInt(eocd + 16) & 0xFFFFFFFFL;
@@ -228,19 +229,19 @@ final class GameImporter {
                 long z64Off = loc.getLong(8);
                 ByteBuffer z64 = ByteBuffer.allocate(56).order(ByteOrder.LITTLE_ENDIAN);
                 readFully(ch, z64Off, z64);
-                if (z64.getInt(0) != 0x06064b50) throw new IOException("Ungültiger ZIP64-Header");
+                if (z64.getInt(0) != 0x06064b50) throw new IOException(ctx.getString(R.string.imp_zip_bad_z64));
                 cdEntries = z64.getLong(32);
                 cdSize = z64.getLong(40);
                 cdOff = z64.getLong(48);
             }
         }
-        if (cdSize <= 0 || cdSize > (64L << 20)) throw new IOException("ZIP-Verzeichnis zu groß: " + cdSize);
+        if (cdSize <= 0 || cdSize > (64L << 20)) throw new IOException(ctx.getString(R.string.imp_zip_cd_too_large, cdSize));
         ByteBuffer cd = ByteBuffer.allocate((int) cdSize).order(ByteOrder.LITTLE_ENDIAN);
         readFully(ch, cdOff, cd);
         List<ZEntry> out = new ArrayList<>((int) Math.min(cdEntries, 4096));
         int p = 0;
         for (long i = 0; i < cdEntries && p + 46 <= cd.capacity(); i++) {
-            if (cd.getInt(p) != 0x02014b50) throw new IOException("Defekter ZIP-Eintrag bei Offset " + p);
+            if (cd.getInt(p) != 0x02014b50) throw new IOException(ctx.getString(R.string.imp_zip_bad_entry, p));
             int method = cd.getShort(p + 10) & 0xFFFF;
             long csz = cd.getInt(p + 20) & 0xFFFFFFFFL;
             long usz = cd.getInt(p + 24) & 0xFFFFFFFFL;
@@ -251,7 +252,7 @@ final class GameImporter {
             byte[] nb = new byte[nlen];
             cd.position(p + 46);
             cd.get(nb);
-            String name = new String(nb, StandardCharsets.UTF_8);
+            String name = new String(nb, StandardCharsets.UTF_8).replace('\\', '/');
             int ep = p + 46 + nlen, eend = ep + elen;
             while (ep + 4 <= eend) {
                 int tag = cd.getShort(ep) & 0xFFFF;
@@ -266,7 +267,7 @@ final class GameImporter {
                 ep += sz;
             }
             p += 46 + nlen + elen + clen;
-            if (name.endsWith("/") || name.contains("..") || name.startsWith("/") || skipped(name)) continue;
+            if (name.endsWith("/") || name.contains("..") || name.startsWith("/")) continue;
             ZEntry ze = new ZEntry();
             ze.name = name; ze.method = method; ze.compSize = csz; ze.size = usz; ze.localOff = loff;
             out.add(ze);
@@ -274,10 +275,10 @@ final class GameImporter {
         return out;
     }
 
-    private static InputStream openEntryStream(final FileChannel ch, ZEntry e) throws IOException {
+    private InputStream openEntryStream(final FileChannel ch, ZEntry e) throws IOException {
         ByteBuffer lh = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
         readFully(ch, e.localOff, lh);
-        if (lh.getInt(0) != 0x04034b50) throw new IOException("Defekter ZIP-Local-Header für " + e.name);
+        if (lh.getInt(0) != 0x04034b50) throw new IOException(ctx.getString(R.string.imp_zip_bad_local, e.name));
         int nlen = lh.getShort(26) & 0xFFFF;
         int elen = lh.getShort(28) & 0xFFFF;
         final long start = e.localOff + 30L + nlen + elen;
@@ -308,26 +309,40 @@ final class GameImporter {
                 }
             };
         }
-        throw new IOException("Nicht unterstützte ZIP-Kompression (" + e.method + ") für " + e.name);
+        throw new IOException(ctx.getString(R.string.imp_zip_bad_method, e.method, e.name));
     }
 
-    /** Unpacks a data pack file into dest (modules first, checked by SHA-256). */
     Result extractPack(File zip, Runnable afterwards) {
         try (FileInputStream fis = new FileInputStream(zip)) {
             return extractPack(fis.getChannel(), afterwards);
         } catch (Exception e) {
-            return new Result(false, "Entpacken fehlgeschlagen: " + e.getMessage());
+            return new Result(false, ctx.getString(R.string.imp_extract_failed, String.valueOf(e.getMessage())));
         }
     }
 
-    /** Unpacks a data pack from an already-open seekable FileChannel (e.g. SAF ParcelFileDescriptor). */
     Result extractPack(FileChannel ch, Runnable afterwards) {
         try {
-            List<ZEntry> es = readZipCentralDir(ch);
-            boolean hasExe = false;
-            for (ZEntry e : es) if ("HouseParty.exe".equals(e.name)) { hasExe = true; break; }
-            if (!hasExe)
-                return new Result(false, "Das Datenpaket enthält kein HouseParty.exe.");
+            List<ZEntry> raw = readZipCentralDir(ch);
+            String prefix = null;
+            for (ZEntry e : raw) {
+                if (e.name.equalsIgnoreCase("HouseParty.exe")) { prefix = ""; break; }
+                if (e.name.toLowerCase(Locale.ROOT).endsWith("/houseparty.exe")) {
+                    prefix = e.name.substring(0, e.name.length() - "HouseParty.exe".length());
+                    break;
+                }
+            }
+            if (prefix == null) return new Result(false, ctx.getString(R.string.imp_pack_no_exe));
+
+            List<ZEntry> es = new ArrayList<>(raw.size());
+            for (ZEntry e : raw) {
+                if (!prefix.isEmpty()) {
+                    if (!e.name.startsWith(prefix)) continue;
+                    e.name = e.name.substring(prefix.length());
+                }
+                if (e.name.isEmpty() || skipped(e.name)) continue;
+                es.add(e);
+            }
+
             es.sort((a, b) -> Integer.compare(order(a.name), order(b.name)));
             total = 0;
             long need = 0;
@@ -336,30 +351,34 @@ final class GameImporter {
                 File f = new File(dest, e.name);
                 if (!(f.isFile() && f.length() == e.size)) need += e.size;
             }
-            if (need > freeBytes(dest) - (500L << 20))
-                return new Result(false, String.format(Locale.ROOT, "Zu wenig freier Speicher zum Entpacken: %.1f GB nötig, %.1f GB frei.", need / 1e9, freeBytes(dest) / 1e9));
+            long avail = freeBytes(dest);
+            if (need > avail - (500L << 20)) {
+                return new Result(false, ctx.getString(R.string.imp_low_space_extract, need / 1e9, avail / 1e9));
+            }
             t0 = System.nanoTime(); done = 0;
             for (ZEntry e : es) {
-                if (cancelled) return new Result(false, "Entpacken abgebrochen.");
+                if (cancelled) return new Result(false, ctx.getString(R.string.imp_extract_cancelled));
                 String rel = e.name;
                 File out = new File(dest, rel);
                 if (out.isFile() && out.length() == e.size) { done += e.size; tick(rel); }
                 else try (InputStream in = openEntryStream(ch, e)) { copy(in, out, rel); }
-                String want = moduleHash(rel);
-                if (want != null) {
-                    String h = sha256(out);
-                    if (!h.equals(want)) {
-                        out.delete();
-                        return new Result(false, rel + " stammt aus einer anderen Spielversion (SHA-256 " + h.substring(0, 12) + "…).");
+                if (!BuildConfig.LAZY_JIT) {
+                    String want = moduleHash(rel);
+                    if (want != null) {
+                        String h = sha256(out);
+                        if (!h.equals(want)) {
+                            out.delete();
+                            return new Result(false, ctx.getString(R.string.imp_wrong_version, rel, h.substring(0, 12)));
+                        }
                     }
                 }
             }
         } catch (Exception e) {
-            return new Result(false, "Entpacken fehlgeschlagen: " + e.getMessage());
+            return new Result(false, ctx.getString(R.string.imp_extract_failed, String.valueOf(e.getMessage())));
         }
-        if (!installed(dest)) return new Result(false, "Das Datenpaket ist unvollständig.");
+        if (!installed(dest)) return new Result(false, ctx.getString(R.string.imp_pack_incomplete));
         if (afterwards != null) try { afterwards.run(); } catch (RuntimeException ignored) { }
-        return new Result(true, String.format(Locale.ROOT, "Datenpaket entpackt: %.2f GB.", total / 1e9));
+        return new Result(true, ctx.getString(R.string.imp_pack_done, total / 1e9));
     }
 
     private static String moduleHash(String rel) {
@@ -373,16 +392,20 @@ final class GameImporter {
     }
 
     private void copy(InputStream in, File out, String rel) throws IOException {
-        out.getParentFile().mkdirs();
+        File parent = out.getParentFile();
+        if (parent != null) parent.mkdirs();
         File part = new File(out.getPath() + ".part");
         try (OutputStream o = new FileOutputStream(part)) {
             int k;
             while ((k = in.read(buf)) > 0) {
-                if (cancelled) throw new IOException("abgebrochen");
+                if (cancelled) throw new IOException(ctx.getString(R.string.imp_cancelled));
                 o.write(buf, 0, k); done += k; tick(rel);
             }
         }
-        if (!part.renameTo(out)) { out.delete(); if (!part.renameTo(out)) throw new IOException("kann nicht schreiben: " + out); }
+        if (!part.renameTo(out)) {
+            out.delete();
+            if (!part.renameTo(out)) throw new IOException(ctx.getString(R.string.imp_write_failed, out.getPath()));
+        }
     }
 
     private void tick(String rel) {

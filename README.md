@@ -1,55 +1,44 @@
-# House Party – static recompilation for Android
+# House Party — Android Compatibility Port (`arm64-v8a`)
 
-*(Deutsch weiter unten)*
+*Deutsch: [README.de.md](README.de.md)*
 
-The PC version of **House Party** (GOG 1.5.2.14040, Unity 2022.3 IL2CPP) running natively on Android arm64:
-the game's x86-64 code (HouseParty.exe, UnityPlayer.dll, GameAssembly.dll and its native plugins) is
-translated to C ahead of time and compiled for ARM. Direct3D 11 runs on Vulkan through DXVK. No emulator,
-no Wine, no Box64. **No game data is included** – you need your own copy of the game.
+Run your own PC copy of **House Party** (Unity `2022.3.62f2` IL2CPP, Win64, Direct3D 11) natively on Android `arm64-v8a` using a clean-room on-device Cranelift ARM64 JIT (or an optional local Self-Build AOT compilation) and DXVK Native over Vulkan. No Wine, no Box64, no copyrighted game files included.
 
-## What you need
-- Your own GOG installation of House Party **1.5.2.14040** (the DLCs are optional). The launcher checks
-  HouseParty.exe, UnityPlayer.dll and GameAssembly.dll by SHA-256.
-- An arm64 Android device with Vulkan 1.1 and **a lot of RAM**: the game needs about 5–7 GB.
-  - Tested: AYN Odin 3 (Snapdragon 8 Elite, 24 GB): main menu 57–120 fps, intro 51–60 fps, in the house ~39–44 fps (1280×720).
-  - Galaxy Tab S8 Ultra (8 GB): reaches the house, but swaps heavily (~3 fps) and Android ends the
-    game after a few minutes. Devices with 8 GB are too small for this game.
+## Two Editions (Dual-Mode)
 
-## Installing the game data
-Start the app and use **"Ordner wählen"** to pick the game folder (the one with
-HouseParty.exe, UnityPlayer.dll, GameAssembly.dll and HouseParty_Data), use **"Datenpaket (ZIP) wählen"**
-to unpack a ZIP/ZIP64 data pack (e.g. from `/sdcard/recomp`), or copy that folder's contents to
-`Android/obb/ch.plum.houseparty/`.
+| Edition | How to get it | Contents |
+| :--- | :--- | :--- |
+| **Clean-Room Lazy JIT** (`v0.2.0-lazy`, default GitHub Release APK, ~15 MB) | Download from **GitHub Releases** or build via `./build.sh --lazy` | **0 lifted game symbols / 0 game assets.** Compiles your own Win64 PE modules on-device via Cranelift ARM64 JIT into an ASLR-safe persistent disk cache (`user/jit_cache/`), with full Win64 C++ EH4 unwind support and native NEON `libvpx` VP8 video acceleration. |
+| **Self-Build Expert AOT** | Build locally via `./build.sh "/path/to/House Party"` | Statically lifts all 6 Win64 PE modules from your own PC installation into native ARM64 C code for maximum CPU throughput on lower-clocked devices. |
 
-## Controls
-- Touch: tap = mouse click (menus, dialogue). In the game an on-screen pad appears: left stick walks,
-  dragging in the right half turns the camera, A/B/X/Y, LB/RB/LT/RT, LS (crouch), RS (grab), Back/Start.
-  While the game shows a mouse cursor (menus, dialogue choices) the pad steps aside. The "Pad" chip hides it.
-- A gamepad (or the Odin's built-in controls) works as an Xbox controller.
+## Features
+- **Bilingual Android Launcher (EN / DE)**: Automatically follows your Android system language.
+- **3-Way Game Data Import**: SAF folder picker (*Choose Folder*), ZIP/ZIP64 pack extractor (*Choose Data Pack*), and automatic internal + microSD (`Android/data/ch.plum.houseparty/files/game`) + OBB (`Android/obb/ch.plum.houseparty/`) discovery.
+- **On-Demand Vulkan Driver Manager (`Droid-Deck/Drivers`)**: 1-tap downloader/updater for **`DD-Turnip-Emu`** with SHA-256 verification and `meta.json` `minApi` + ELF `PT_LOAD` page-size pre-flight checks, plus custom Adrenotools `.zip`/`.so` import via SAF. Auto mode prefers `DD-Turnip-Emu` on Adreno 6xx/7xx/8xx and System Vulkan on Mali/Immortalis/Xclipse, with an automatic `.vk_boot_pending` crash-guard fallback.
+- **Controls & Gyro Aiming**: Native Xbox/XInput hardware controller support (AYN Odin, Bluetooth/USB pads), auto-hiding on-screen touch pad (passes menu taps through), and optional **Gyro Aiming** (`Off | Hold L2/LT | Always On`, adjustable sensitivity & Y-axis inversion, orientation-aware `Sensor.TYPE_GYROSCOPE`).
+- **Settings, Saves & Diagnostics**: Resolution (`540p | 720p | 900p | Native`), Graphics Preset (`Low | Medium | High`), FPS Cap (`30 | 60 | Uncapped`), Save Export/Import (`.zip` via SAF), Clear JIT & DXVK Cache, and **1-Tap Copy Log** + **Export Log (GitHub)** with a structured diagnostic header.
 
-## Known limitations
-- In-game web pages (Vuplex/Chromium) are not available.
-- GOG Galaxy (achievements, cloud saves) is not available.
-- In the house the main thread is the limit (~39–44 fps on a Snapdragon 8 Elite at 1280×720).
+## Requirements & Verified Performance
+- Your own 64-bit PC copy of **House Party** (GOG `1.5.2.14040` verified; DLCs optional).
+- An `arm64-v8a` Android 10+ (API 29+) device with Vulkan 1.1+ and **12 GB+ RAM recommended** (House Party uses ~5–7 GB RAM in-game; 8 GB devices swap heavily and may be terminated by Android).
+- **Verified on AYN Odin 3** (Snapdragon 8 Elite / Adreno 830, 24 GB RAM, Android 15, `1280×720`, Medium preset, `DD-Turnip-Emu v1.5.0` Mesa 27.0.0-devel):
+  - **Clean-Room Lazy JIT (`v0.2.0-lazy`, 15 MB APK, 0 lifted symbols)**: Main Menu **50–52 FPS**, Intro/TV Cutscene **30–37 FPS** (with native NEON `libvpx` VP8 video decode), In-House 3D **~18–35 FPS** (56,744 functions cached to disk in `user/jit_cache/` for fast subsequent launches; clean Home/Resume verified).
+  - **Self-Build Expert AOT**: Main Menu **57–120 FPS**, Intro **51–60 FPS**, In-House **39–44 FPS**.
+- **Note on Adreno 830**: Both `DD-Turnip-Emu v1.5.0` (Auto) and System Vulkan work cleanly; if you notice minor HDRP refraction/bloom glitches on experimental Adreno 8xx Turnip builds, switch **Vulkan Driver → System** in the launcher.
 
-## Building
-See `AGENTS.md` (pipeline, Docker images, debug switches) and `port/RECOMP_STATUS.md` (what was fixed and
-how). The build needs your own game files to lift the modules (`ref/`, never committed).
+## Building from Source
 
----
+```bash
+# 1. Clean-Room Lazy JIT APK (no PC game files required)
+./build.sh --lazy
 
-# House Party – statische Rekompilierung für Android
+# 2. Self-Build Expert AOT APK (uses your own local PC copy)
+./build.sh "/path/to/House Party"
+```
 
-Die PC-Version von **House Party** (GOG 1.5.2.14040, Unity 2022.3 IL2CPP) läuft nativ auf Android arm64:
-der x86-64-Code des Spiels wird vorab nach C übersetzt und für ARM kompiliert, Direct3D 11 läuft über
-DXVK auf Vulkan. Kein Emulator, kein Wine, kein Box64. **Keine Spieldaten enthalten** – du brauchst
-deine eigene Kopie.
+## Known Limitations
+- In-game web pages (`VuplexWebViewWindows.dll` / Chromium) are stubbed.
+- GOG Galaxy achievements / cloud saves are offline-stubbed.
 
-- Benötigt: eigene GOG-Installation **1.5.2.14040** (DLCs optional) und ein Gerät mit **viel RAM**
-  (das Spiel braucht 5–7 GB). Getestet: Odin 3 (24 GB) – Menü 57–120 fps, Intro 51–60 fps, im Haus ~39–44 fps. Auf dem
-  Tab S8 Ultra (8 GB) reicht der Speicher nicht.
-- Spieldaten: in der App „Ordner wählen“ oder „Datenpaket (ZIP) wählen“ (z. B. aus `/sdcard/recomp`), oder
-  den Spielordner nach `Android/obb/ch.plum.houseparty/` kopieren.
-- Steuerung: Tippen = Mausklick; im Spiel virtuelles Pad (linker Stick laufen, rechts wischen = umschauen),
-  in Menüs blendet es sich aus. Gamepads funktionieren als Xbox-Controller.
-- Nicht verfügbar: Webseiten im Spiel (Vuplex), GOG Galaxy.
+## License & Legal
+Source code in this repository is licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party open-source attributions. *House Party* is a trademark of Eek! Games, LLC; this project is an independent clean-room compatibility port and contains zero game assets or copyrighted binaries.

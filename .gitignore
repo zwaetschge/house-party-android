@@ -38,3 +38,6 @@ third_party/dxvk-native/
 *_dxgi.log
 *.dxvk-cache
 third_party/libvpx-*/
+third_party/libadrenotools/
+jit/target/
+

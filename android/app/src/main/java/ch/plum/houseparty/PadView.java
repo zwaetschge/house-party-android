@@ -6,21 +6,23 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.util.SparseArray;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 
+import java.util.Locale;
+
 /**
- * On-screen gamepad over the game surface. It drives the same XInput pad as a real controller
- * (HouseActivity.nativeSetPad): left stick (move), A/B/X/Y, shoulder buttons and triggers,
- * Back/Start. Drags in the right part of the screen turn the camera like a mouse
- * (HouseActivity.nativeLook), short taps there are clicks. Touches that hit none of the controls
- * reach the game surface below as mouse input. While the game shows a mouse cursor (menus,
- * dialogue) the controls step aside; the "Pad" chip hides or shows them for good.
+ * On-screen gamepad overlay over the game surface driving XInput pad 0 + mouse look/tap
+ * (HouseActivity.native*). Automatically hides when a real physical gamepad (e.g. AYN Odin)
+ * is connected or when the game shows a mouse cursor (menus/dialogue), and never swallows
+ * menu taps outside its controls.
  */
 public class PadView extends View {
     static final int A = 0x1000, B = 0x2000, X = 0x4000, Y = 0x8000, LB = 0x100, RB = 0x200,
             START = 0x10, BACK = 0x20, LS = 0x40, RS = 0x80;
-    static final int LT = 1 << 16, RT = 1 << 17;                 // triggers, sent as 255
+    static final int LT = 1 << 16, RT = 1 << 17;
 
     private static final class Btn {
         final String label; final int bits; final RectF r = new RectF(); final boolean round;
@@ -36,9 +38,12 @@ public class PadView extends View {
         new Btn("LS", LS, true), new Btn("RS", RS, true),
     };
     private final RectF toggle = new RectF();
-    private boolean shown = true, autoHidden = false;
+    private final boolean forceShow;
+    private boolean shown;
+    private boolean autoHidden = false;
     private float lookX, lookY;
-    static final float LOOK_GAIN = 1.0f;                        // mouse pixels per touch pixel (render scale)
+    static final float LOOK_GAIN = 1.0f;
+
     private final Runnable cursorPoll = new Runnable() {
         @Override public void run() {
             boolean hide;
@@ -51,18 +56,47 @@ public class PadView extends View {
             postDelayed(this, 250);
         }
     };
-    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); post(cursorPoll); }
-    @Override protected void onDetachedFromWindow() { removeCallbacks(cursorPoll); super.onDetachedFromWindow(); }
-    private boolean active() { return shown && !autoHidden; }
-    // pointer id -> what it holds: -1 left stick, -2 right stick, -3 toggle, else button index
+
     private final SparseArray<Integer> owner = new SparseArray<>();
     private float stickCx, stickCy, stickR, lx, ly, rx, ry, rsX0, rsY0;
     private long rsT0;
     private boolean rsMoved;
     private int held;
 
-    public PadView(Context c) {
+    static boolean isRealGamepadDevice(InputDevice d) {
+        if (d == null || d.isVirtual()) return false;
+        int src = d.getSources();
+        boolean hasSrc = (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+        if (!hasSrc) return false;
+        String name = d.getName();
+        if (name != null) {
+            String low = name.toLowerCase(Locale.ROOT);
+            /* Filter Xiaomi/POCO/Qualcomm phantom fingerprint & uinput sensors exposing joystick/gamepad bits. */
+            if (low.contains("fingerprint") || low.contains("fpc") || low.contains("goodix")
+                    || low.contains("uinput-") || low.contains("gf_input") || low.contains("silead")
+                    || low.contains("touchscreen") || low.contains("sensor")) {
+                return false;
+            }
+        }
+        boolean[] keys = d.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B);
+        boolean hasButtons = keys != null && keys.length >= 2 && keys[0] && keys[1];
+        boolean hasAxes = d.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null
+                && d.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) != null;
+        return hasButtons && hasAxes;
+    }
+
+    static boolean hasHardwareGamepad() {
+        for (int id : InputDevice.getDeviceIds()) {
+            if (isRealGamepadDevice(InputDevice.getDevice(id))) return true;
+        }
+        return false;
+    }
+
+    public PadView(Context c, boolean forceShow) {
         super(c);
+        this.forceShow = forceShow;
+        this.shown = forceShow || !hasHardwareGamepad();
         stroke.setStyle(Paint.Style.STROKE);
         stroke.setStrokeWidth(3f);
         stroke.setColor(Color.argb(170, 255, 255, 255));
@@ -70,24 +104,40 @@ public class PadView extends View {
         text.setTextAlign(Paint.Align.CENTER);
     }
 
+    void onHardwareGamepadInput() {
+        if (!forceShow && shown) {
+            shown = false;
+            release();
+            invalidate();
+        }
+    }
+
+    boolean isLeftTriggerHeld() {
+        return (held & LT) != 0;
+    }
+
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); post(cursorPoll); }
+    @Override protected void onDetachedFromWindow() { removeCallbacks(cursorPoll); super.onDetachedFromWindow(); }
+    private boolean active() { return shown && !autoHidden; }
+
     @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
-        float u = Math.min(w, h) / 12f;                           // layout unit
+        float u = Math.min(w, h) / 12f;
         stickR = u * 1.6f; stickCx = u * 2.4f; stickCy = h - u * 2.6f;
         float cx = w - u * 2.6f, cy = h - u * 2.8f, b = u * 0.75f, d = u * 1.25f;
-        btns[0].r.set(cx - b, cy + d - b, cx + b, cy + d + b);   // A bottom
-        btns[1].r.set(cx + d - b, cy - b, cx + d + b, cy + b);   // B right
-        btns[2].r.set(cx - d - b, cy - b, cx - d + b, cy + b);   // X left
-        btns[3].r.set(cx - b, cy - d - b, cx + b, cy - d + b);   // Y top
+        btns[0].r.set(cx - b, cy + d - b, cx + b, cy + d + b);
+        btns[1].r.set(cx + d - b, cy - b, cx + d + b, cy + b);
+        btns[2].r.set(cx - d - b, cy - b, cx - d + b, cy + b);
+        btns[3].r.set(cx - b, cy - d - b, cx + b, cy - d + b);
         float sw = u * 2.2f, sh = u * 0.9f;
-        btns[4].r.set(u * 0.6f, h - u * 6.6f, u * 0.6f + sw, h - u * 6.6f + sh);       // LB
-        btns[6].r.set(u * 0.6f, h - u * 7.8f, u * 0.6f + sw, h - u * 7.8f + sh);       // LT
-        btns[5].r.set(w - u * 0.6f - sw, h - u * 6.6f, w - u * 0.6f, h - u * 6.6f + sh); // RB
-        btns[7].r.set(w - u * 0.6f - sw, h - u * 7.8f, w - u * 0.6f, h - u * 7.8f + sh); // RT
-        btns[8].r.set(w / 2f - u * 2.6f, u * 0.4f, w / 2f - u * 0.4f, u * 1.2f);         // Back
-        btns[9].r.set(w / 2f + u * 0.4f, u * 0.4f, w / 2f + u * 2.6f, u * 1.2f);         // Start
-        float sb = u * 0.55f;                                                      // stick clicks
+        btns[4].r.set(u * 0.6f, h - u * 6.6f, u * 0.6f + sw, h - u * 6.6f + sh);
+        btns[6].r.set(u * 0.6f, h - u * 7.8f, u * 0.6f + sw, h - u * 7.8f + sh);
+        btns[5].r.set(w - u * 0.6f - sw, h - u * 6.6f, w - u * 0.6f, h - u * 6.6f + sh);
+        btns[7].r.set(w - u * 0.6f - sw, h - u * 7.8f, w - u * 0.6f, h - u * 7.8f + sh);
+        btns[8].r.set(w / 2f - u * 2.6f, u * 0.4f, w / 2f - u * 0.4f, u * 1.2f);
+        btns[9].r.set(w / 2f + u * 0.4f, u * 0.4f, w / 2f + u * 2.6f, u * 1.2f);
+        float sb = u * 0.55f;
         btns[10].r.set(stickCx + stickR * 1.15f - sb, stickCy - stickR * 1.05f - sb, stickCx + stickR * 1.15f + sb, stickCy - stickR * 1.05f + sb);
-        btns[11].r.set(cx - d * 2.3f - sb, cy + d - sb, cx - d * 2.3f + sb, cy + d + sb);   // RS: grab
+        btns[11].r.set(cx - d * 2.3f - sb, cy + d - sb, cx - d * 2.3f + sb, cy + d + sb);
         toggle.set(w - u * 2.0f, u * 0.4f, w - u * 0.4f, u * 1.2f);
         text.setTextSize(u * 0.45f);
     }
@@ -96,7 +146,7 @@ public class PadView extends View {
         fill.setColor(Color.argb(90, 0, 0, 0));
         cv.drawRoundRect(toggle, 12, 12, fill);
         cv.drawRoundRect(toggle, 12, 12, stroke);
-        cv.drawText(shown ? "Pad ✕" : "Pad", toggle.centerX(), toggle.centerY() + text.getTextSize() / 3, text);
+        cv.drawText(shown ? "Pad \u2715" : "Pad", toggle.centerX(), toggle.centerY() + text.getTextSize() / 3, text);
         if (!active()) return;
         fill.setColor(Color.argb(60, 255, 255, 255));
         cv.drawCircle(stickCx, stickCy, stickR, fill);
@@ -122,7 +172,7 @@ public class PadView extends View {
             r.inset(-r.width() * 0.15f, -r.height() * 0.15f);
             if (r.contains(x, y)) return i;
         }
-        if (x > getWidth() * 0.45f && y > getHeight() * 0.25f) return -2;   // right half: camera stick
+        if (x > getWidth() * 0.45f && y > getHeight() * 0.25f) return -2;
         return Integer.MIN_VALUE;
     }
 
@@ -131,7 +181,7 @@ public class PadView extends View {
         switch (a) {
         case MotionEvent.ACTION_DOWN: case MotionEvent.ACTION_POINTER_DOWN: {
             int h = hit(e.getX(idx), e.getY(idx));
-            if (h == Integer.MIN_VALUE) return a != MotionEvent.ACTION_DOWN || owner.size() > 0;   // not ours: to the game
+            if (h == Integer.MIN_VALUE) return a != MotionEvent.ACTION_DOWN || owner.size() > 0;
             if (h == -3) { shown = !shown; release(); invalidate(); return true; }
             owner.put(id, h);
             if (h == -2) { rsX0 = lookX = e.getX(idx); rsY0 = lookY = e.getY(idx); rsT0 = e.getEventTime(); rsMoved = false; }
@@ -140,6 +190,7 @@ public class PadView extends View {
             return true;
         }
         case MotionEvent.ACTION_MOVE:
+            if (owner.size() == 0) return false;
             move(e);
             return true;
         case MotionEvent.ACTION_UP: case MotionEvent.ACTION_POINTER_UP: case MotionEvent.ACTION_CANCEL: {
@@ -149,7 +200,6 @@ public class PadView extends View {
             if (h != null) {
                 if (h == -1) { lx = 0; ly = 0; }
                 if (h == -2) {
-                    // a short tap in the camera area is a click for the game (menus, dialogue)
                     if (!rsMoved && e.getEventTime() - rsT0 < 300)
                         HouseActivity.nativeTap(e.getX(idx) / getWidth(), e.getY(idx) / getHeight());
                 }
@@ -160,7 +210,7 @@ public class PadView extends View {
             return true;
         }
         }
-        return true;
+        return false;
     }
 
     private void move(MotionEvent e) {

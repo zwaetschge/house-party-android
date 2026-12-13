@@ -34,7 +34,7 @@ void w64_log(const char *fmt, ...)
     va_end(ap);
     pthread_mutex_lock(&g_log_mu);
 #ifdef __ANDROID__
-    __android_log_write(ANDROID_LOG_INFO, "mew", buf);
+    __android_log_write(ANDROID_LOG_INFO, "houseparty", buf);
 #endif
     fputs(buf, stderr);
     if (buf[0] && buf[strlen(buf) - 1] != '\n') fputc('\n', stderr);
@@ -295,6 +295,9 @@ static void ht_build(void)
         while (g_ht[h].va && g_ht[h].va != g_ovr[k].va) h = (h + 1) & (HT_SIZE - 1);
         g_ht[h].va = g_ovr[k].va;
         g_ht[h].fn = g_ovr[k].fn;
+#ifdef W64_LAZY_JIT
+        { extern void w64_jit_add_override_va(uint64_t va); w64_jit_add_override_va(g_ovr[k].va); }
+#endif
         w64_log("[ovr] %#llx -> host %s", (unsigned long long)g_ovr[k].va, g_ovr[k].name);
     }
 }
@@ -400,7 +403,7 @@ void dispatch(CPU *c, uint64_t target)
         }
         if (w64_trace) w64_log("[imp] %s", s->name);
         t_cur_slot = i;
-        if (!s->fn) unimpl_import(c);
+        if (!s->fn) { unimpl_import(c); return; }
         if (t_reg) {
             int64_t sv = t_reg->slot;
             if (t_reg->suspend) w64_park();
@@ -439,6 +442,10 @@ void dispatch(CPU *c, uint64_t target)
         } else w64_native_call(c, target);
         return;
     }
+#ifdef W64_LAZY_JIT
+    extern int w64_jit_dispatch(CPU *c, uint64_t target);
+    if (tm && w64_jit_dispatch(c, target)) return;
+#endif
     if (target == 0) w64_fatal(c, "call to NULL");
     w64_fatal(c, "dispatch to unknown guest address %#llx", (unsigned long long)target);
 }
@@ -655,7 +662,11 @@ int w64_load(const char *gamedir)
         v = 2; memcpy(g_peb + 0x124, &v, 4);            /* OSPlatformId */
         v = 8; memcpy(g_peb + 0xB8, &v, 4);             /* NumberOfProcessors */
     }
+    { extern void hp_vp8_register_if_match(void) __attribute__((weak)); if (hp_vp8_register_if_match) hp_vp8_register_if_match(); }
     ht_build();
+#ifdef W64_LAZY_JIT
+    { extern int w64_jit_setup(const char *userdir); if (w64_jit_setup(w64_userdir)) return -1; }
+#endif
     return 0;
 }
 

@@ -19,6 +19,8 @@
 #include <sys/system_properties.h>
 #include <unistd.h>
 
+void hp_load_custom_vulkan_driver(const char *tempDir);
+const char *hp_vk_driver_summary(void);
 void *hp_wsi_set_window(ANativeWindow *window);
 int hp_wsi_has_window(void);
 void hp_wsi_set_screen(uint32_t w, uint32_t h);
@@ -110,7 +112,16 @@ int w64_audio_sink_open(int rate, int channels)
     SDL_ResumeAudioStreamDevice(g_astream);
     return 0;
 }
-void w64_audio_sink_write(const float *frames, int n) { if (g_astream) SDL_PutAudioStreamData(g_astream, frames, n * g_ach * (int)sizeof(float)); }
+void w64_audio_sink_write(const float *frames, int n)
+{
+    if (!g_astream || n <= 0) return;
+    /* Cap AAudio/SDL queue at ~350 ms so bursty startup/stutter never builds runaway audio lag. */
+    int max_bytes = 16800 * g_ach * (int)sizeof(float);
+    if (SDL_GetAudioStreamQueued(g_astream) > max_bytes) {
+        SDL_ClearAudioStream(g_astream);
+    }
+    SDL_PutAudioStreamData(g_astream, frames, n * g_ach * (int)sizeof(float));
+}
 int w64_audio_sink_queued(void) { return g_astream ? SDL_GetAudioStreamQueued(g_astream) / (g_ach * (int)sizeof(float)) : 0; }
 
 /* ---- House Party graphics settings (PlayerPrefs in the file-backed registry) ----
@@ -138,6 +149,23 @@ static void hp_graphics_prefs(void)
     for (size_t i = 0; i < sizeof hp_prefs / sizeof *hp_prefs; i++) {
         int d = low_ram ? hp_prefs[i].low_def : hp_prefs[i].def;
         if (d >= 0) { uint32_t v = (uint32_t)d; w64_reg_default(HP_KEY, hp_prefs[i].name, 4, &v, 4); }
+    }
+    const char *pr = getenv("HP_PRESET");
+    if (pr && *pr) {
+        int p = atoi(pr);
+        /* 0 = Performance (Low), 1 = Balanced (Medium), 2 = Quality (High) */
+        uint32_t q = (p <= 0) ? 0u : (p == 1 ? 1u : 2u);
+        uint32_t low = (p <= 0) ? 0u : 1u;
+        w64_reg_force(HP_KEY, "QualityV1.3_h2856035122", 4, &q, 4);
+        w64_reg_force(HP_KEY, "UnityGraphicsQuality_h1669003810", 4, &q, 4);
+        w64_reg_force(HP_KEY, "ShadowsV1.3_h1593008106", 4, &q, 4);
+        w64_reg_force(HP_KEY, "AOQualityV1.3_h4268865628", 4, &low, 4);
+        w64_reg_force(HP_KEY, "VMFogQualityV1.3_h4140456359", 4, &low, 4);
+        w64_reg_force(HP_KEY, "ReflectionsV1.3_h19943467", 4, &low, 4);
+        w64_reg_force(HP_KEY, "MirrorsV1.3_h3233193333", 4, &low, 4);
+        w64_reg_force(HP_KEY, "MotionBlurV1.3_h3802434504", 4, &low, 4);
+        w64_reg_force(HP_KEY, "AntiAliasingV1.3_h3572285051", 4, &low, 4);
+        w64_log("[android] graphics preset=%d (Quality=%u)", p, q);
     }
     const char *e = getenv("W64_REG_SET");
     if (!e) return;
@@ -339,6 +367,20 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     snprintf(logp, sizeof logp, "%s/runtime.log", w64_userdir);
     unlink(logp);
     setenv("W64_LOGFILE", logp, 0);
+    {
+        char boot_m[1200], fb_m[1200], drv_file[1200];
+        snprintf(boot_m, sizeof boot_m, "%s/.vk_boot_pending", w64_userdir);
+        snprintf(fb_m, sizeof fb_m, "%s/.vk_fallback_notice", w64_userdir);
+        setenv("HP_VK_BOOT_MARKER", boot_m, 1);
+        setenv("HP_VK_FALLBACK_MARKER", fb_m, 1);
+        const char *cdir = getenv("HP_CACHE_DIR");
+        hp_load_custom_vulkan_driver(cdir && *cdir ? cdir : w64_userdir);
+        const char *vk_sum = hp_vk_driver_summary();
+        w64_log("[vulkan] %s", vk_sum);
+        snprintf(drv_file, sizeof drv_file, "%s/vk_driver_active.txt", w64_userdir);
+        FILE *df = fopen(drv_file, "w");
+        if (df) { fputs(vk_sum, df); fputc('\n', df); fclose(df); }
+    }
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
     if (chdir(w64_gamedir)) {}

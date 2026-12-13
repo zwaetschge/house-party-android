@@ -79,8 +79,11 @@ replace("src/dxvk/dxvk_memory.cpp",
 # therefore defaults to off on that driver (a dxvk.conf entry still overrides).
 replace("src/d3d11/d3d11_options.cpp",
         "    this->floatControls         = config.getOption<bool>(\"d3d11.floatControls\", true);",
-        "    this->floatControls         = config.getOption<bool>(\"d3d11.floatControls\",\n"
-        "      devInfo.khrDeviceDriverProperties.driverID != VK_DRIVER_ID_QUALCOMM_PROPRIETARY_KHR);")
+        "#ifdef __ANDROID__\n"
+        "    this->floatControls         = config.getOption<bool>(\"d3d11.floatControls\", false);\n"
+        "#else\n"
+        "    this->floatControls         = config.getOption<bool>(\"d3d11.floatControls\", true);\n"
+        "#endif")
 # ---- implicit flush at render-target changes under the bridge's control ----------
 replace("src/d3d11/d3d11_context_imm.cpp", '          ID3D11DepthStencilView*           pDepthStencilView) {\n    FlushImplicit(TRUE);\n    \n    D3D11DeviceContext::OMSetRenderTargets(', '          ID3D11DepthStencilView*           pDepthStencilView) {\n    if (int m = hp_rp_mode()) { if (m == 2) Flush(); else TmBarrier(); } else if (hp_rt_change_flush()) FlushImplicit(TRUE);\n    \n    D3D11DeviceContext::OMSetRenderTargets(')
 replace("src/d3d11/d3d11_context_imm.cpp", '    const UINT*                             pUAVInitialCounts) {\n    FlushImplicit(TRUE);\n\n    D3D11DeviceContext::OMSetRenderTargetsAndUnorderedAccessViews(', '    const UINT*                             pUAVInitialCounts) {\n    if (int m = hp_rp_mode()) { if (m == 2) Flush(); else TmBarrier(); } else if (hp_rt_change_flush()) FlushImplicit(TRUE);\n\n    D3D11DeviceContext::OMSetRenderTargetsAndUnorderedAccessViews(')
@@ -807,6 +810,21 @@ replace(SCC,
 replace(SCC,
         '    env::setThreadName("dxvk-shader");\n',
         '    env::setThreadName("dxvk-shader");\n    setpriority(PRIO_PROCESS, 0, 10);\n')
+
+# ---- Custom Vulkan driver hook (libadrenotools / dlopen override) ------------------------------
+# Allows android/native/vk_driver.cpp to override vkGetInstanceProcAddr before DXVK creates its
+# VkInstance. Weak symbol keeps host builds working without vk_driver.cpp.
+replace("src/vulkan/vulkan_loader.cpp",
+        "  static const PFN_vkGetInstanceProcAddr GetInstanceProcAddr = vkGetInstanceProcAddr;\n",
+        '  extern "C" __attribute__((weak)) PFN_vkGetInstanceProcAddr hp_vk_get_instance_proc_addr(void);\n'
+        "  static inline PFN_vkGetInstanceProcAddr GetInstanceProcAddrFn() {\n"
+        "    if (hp_vk_get_instance_proc_addr) {\n"
+        "      PFN_vkGetInstanceProcAddr fn = hp_vk_get_instance_proc_addr();\n"
+        "      if (fn) return fn;\n"
+        "    }\n"
+        "    return vkGetInstanceProcAddr;\n"
+        "  }\n")
+replace("src/vulkan/vulkan_loader.cpp", "dxvk::vk::GetInstanceProcAddr(", "dxvk::vk::GetInstanceProcAddrFn()(", count=0)
 
 (args.output / "version.h").write_text('#define DXVK_VERSION "native-1.9.2b-hp-android"\n')
 (args.output / "PINNED_REVISION").write_text(PIN + "\n")
